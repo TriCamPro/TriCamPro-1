@@ -1,0 +1,6 @@
+{
+  "name": "TriCam Pro",
+  "description": "Native Android CameraX & Jetpack Compose tri-flagship camera studio optimized for Samsung Galaxy A30 (Exynos 7904), with interactive web preview and full Kotlin source exporter.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
