@@ -12,8 +12,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Unzip project
-        run: unzip -o "*.zip"
+      - name: Unzip project if zipped
+        run: |
+          if ls *.zip 1> /dev/null 2>&1; then
+            unzip -o "*.zip"
+          else
+            echo "Files are already unzipped!"
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
