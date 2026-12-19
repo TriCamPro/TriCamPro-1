@@ -208,11 +208,12 @@ class DirectUltrawideCamera2Controller(
         val sOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+        val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG)?.filterNotNull().orEmpty()
         val chosenJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: Size(2560, 1920)
 
-        val previewSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+        val previewSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java)?.filterNotNull()?.toTypedArray()
+            ?: emptyArray()
         val chosenPreview = chooseOptimalPreviewSize(
             previewSizes,
             textureView.width.coerceAtLeast(1080),
@@ -487,7 +488,7 @@ class DirectUltrawideCamera2Controller(
         textureView.setTransform(matrix)
     }
 
-    private fun chooseOptimalPreviewSize(sizes: Array<Size>, targetW: Int, targetH: Int): Size {
+    private fun chooseOptimalPreviewSize(sizes: Array<out Size>, targetW: Int, targetH: Int): Size {
         if (sizes.isEmpty()) return Size(1280, 960)
         val fourByThree = sizes.filter {
             val ratio = it.width.toFloat() / it.height.coerceAtLeast(1).toFloat()
