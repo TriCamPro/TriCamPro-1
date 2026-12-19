@@ -120,7 +120,10 @@ object Camera2ProControls {
         val targetIndex = when (state.brandMode) {
             BrandMode.OPPO -> {
                 // Slight shadow preservation in atmospheric Night mode (-1 step) plus manual EV bias
-                val nightOffset = if (state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT) -1 else 0
+                val nightOffset = if (
+                    state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT ||
+                    state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT_PLUS
+                ) -1 else 0
                 val isoBias = if (!state.hardwareInfo.supportsManualSensor && state.oppoIso > 0) {
                     when {
                         state.oppoIso <= 200 -> -1

@@ -1,5 +1,3 @@
 -keep class com.tricampro.camera.** { *; }
 -keepclassmembers class androidx.camera.** { *; }
 -dontwarn androidx.camera.**
--keep class org.opencv.** { *; }
--dontwarn org.opencv.**

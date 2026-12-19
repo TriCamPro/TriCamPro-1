@@ -244,7 +244,7 @@ fun ShutterAndLensBar(
             }
         }
 
-        // Capture Mode Selector (PHOTO / PORTRAIT / NIGHT / VIDEO / PANO / BURST)
+        // Capture Mode Selector (PHOTO / PORTRAIT / NIGHT / NIGHT+ / VIDEO / BURST)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -295,7 +295,8 @@ fun ShutterAndLensBar(
                 isRecording = state.isRecording,
                 isNightCapturing = state.isNightCapturing,
                 nightProgress = state.nightFusionProgress,
-                isPanoramaCapturing = state.isPanoramaCapturing,
+                isNightPlusCapturing = state.isNightPlusCapturing,
+                nightPlusProgress = state.nightPlusProgress,
                 isBurstCapturing = state.isBurstCapturing,
                 burstShotCount = state.burstShotCount,
                 burstMaxShots = state.burstMaxShots,
@@ -662,7 +663,8 @@ private fun BrandShutterButton(
     isRecording: Boolean,
     isNightCapturing: Boolean,
     nightProgress: Float,
-    isPanoramaCapturing: Boolean,
+    isNightPlusCapturing: Boolean,
+    nightPlusProgress: Float,
     isBurstCapturing: Boolean,
     burstShotCount: Int,
     burstMaxShots: Int,
@@ -735,6 +737,29 @@ private fun BrandShutterButton(
                     modifier = Modifier.size(56.dp)
                 )
             }
+            captureMode == CaptureMode.NIGHT_PLUS && isNightPlusCapturing -> {
+                val smoothProgress by animateFloatAsState(
+                    targetValue = nightPlusProgress.coerceIn(0.05f, 1f),
+                    animationSpec = tween(durationMillis = 120),
+                    label = "nightPlusRing"
+                )
+                CircularProgressIndicator(
+                    progress = { smoothProgress },
+                    color = ringColor,
+                    trackColor = Color.White.copy(alpha = 0.22f),
+                    strokeWidth = 3.5.dp,
+                    modifier = Modifier.size(66.dp)
+                )
+                Text(
+                    text = "HOLD\nSTEADY",
+                    color = Color.White,
+                    fontSize = 8.sp,
+                    lineHeight = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
             captureMode == CaptureMode.BURST && isBurstCapturing -> {
                 Box(
                     modifier = Modifier
@@ -752,15 +777,6 @@ private fun BrandShutterButton(
                         fontWeight = FontWeight.ExtraBold
                     )
                 }
-            }
-            captureMode == CaptureMode.PANORAMA && isPanoramaCapturing -> {
-                Box(
-                    modifier = Modifier
-                        .scale(scale)
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(ringColor)
-                )
             }
             isRecording -> {
                 Box(
@@ -788,12 +804,13 @@ private fun BrandShutterButton(
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 0.5.sp
                         )
-                    } else if (captureMode == CaptureMode.PANORAMA) {
-                        Box(
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clip(RoundedCornerShape(4.dp))
-                                .border(2.dp, Color.Black, RoundedCornerShape(4.dp))
+                    } else if (captureMode == CaptureMode.NIGHT_PLUS) {
+                        Text(
+                            text = "N+",
+                            color = Color.Black,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
                 }

@@ -18,6 +18,7 @@ import com.tricampro.camera.model.FilterPreset
 import java.io.ByteArrayInputStream
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -152,6 +153,166 @@ object PhotoPostProcessor {
                     (r.coerceIn(0, 255) shl 16) or
                     (g.coerceIn(0, 255) shl 8) or
                     bl.coerceIn(0, 255)
+            }
+
+            out.setPixels(outRow, 0, w, 0, y, w, count)
+            y += count
+        }
+
+        aligned.forEach { it.recycle() }
+        return out
+    }
+
+    /**
+     * Night+ 4-frame bracketed exposure stacking (-2 EV, 0 EV, +2 EV, +2 EV) tailored for
+     * Galaxy A30 memory limits (96-row horizontal strip processing):
+     * - Weighted highlight protection from the -2 EV frame keeps streetlights/signs from clipping
+     * - Averages both +2 EV frames to cut high-ISO shadow noise
+     * - Applies brand-tuned shadow-lifting tone mapping (iPhone warm night, Galaxy vivid contrast,
+     *   Oppo Hasselblad deep-shadow atmospheric look)
+     */
+    fun fuseNightPlusFrames(
+        frames: List<ByteArray>,
+        isFrontCamera: Boolean,
+        brandMode: BrandMode
+    ): Bitmap {
+        if (frames.isEmpty()) error("No frames captured")
+        if (frames.size == 1) return decodeAndOrient(frames.first(), isFrontCamera)
+
+        val bitmaps = frames.map { decodeAndOrient(it, isFrontCamera) }
+        val w = bitmaps.minOf { it.width }
+        val h = bitmaps.minOf { it.height }
+
+        val aligned = bitmaps.map { bmp ->
+            if (bmp.width == w && bmp.height == h) bmp
+            else Bitmap.createScaledBitmap(bmp, w, h, true).also { if (it !== bmp) bmp.recycle() }
+        }
+
+        val bDark = aligned[0] // -2 EV (highlight recovery)
+        val bMid = aligned.getOrElse(1) { bDark } // 0 EV (anchor exposure)
+        val bBrightA = aligned.getOrElse(2) { bMid } // +2 EV frame A (shadow lift + noise avg)
+        val bBrightB = aligned.getOrElse(3) { bBrightA } // +2 EV frame B (shadow lift + noise avg)
+
+        // Precompute brand-specific tone-mapping LUT (256 entries) for fast, smooth shadow lift & contrast
+        val gamma = when (brandMode) {
+            BrandMode.IPHONE -> 0.86f
+            BrandMode.GALAXY -> 0.82f
+            BrandMode.OPPO -> 0.94f
+        }
+        val contrastSlope = when (brandMode) {
+            BrandMode.IPHONE -> 1.06f
+            BrandMode.GALAXY -> 1.15f
+            BrandMode.OPPO -> 1.08f
+        }
+        val warmR = when (brandMode) {
+            BrandMode.IPHONE -> 1.045f
+            BrandMode.GALAXY -> 1.00f
+            BrandMode.OPPO -> 1.015f
+        }
+        val warmG = when (brandMode) {
+            BrandMode.IPHONE -> 1.012f
+            BrandMode.GALAXY -> 1.01f
+            BrandMode.OPPO -> 1.00f
+        }
+        val warmB = when (brandMode) {
+            BrandMode.IPHONE -> 0.955f
+            BrandMode.GALAXY -> 1.035f
+            BrandMode.OPPO -> 0.99f
+        }
+        val satBoost = when (brandMode) {
+            BrandMode.IPHONE -> 1.04f
+            BrandMode.GALAXY -> 1.14f
+            BrandMode.OPPO -> 1.03f
+        }
+
+        val toneLut = FloatArray(256) { idx ->
+            val x = idx / 255f
+            var lifted = x.pow(gamma)
+            // Gentle midtone S-curve around 0.45 for crisp night contrast
+            val centered = lifted - 0.45f
+            lifted = (0.45f + centered * contrastSlope).coerceIn(0f, 1f)
+            // Soft highlight shoulder roll-off above 0.82 to prevent harsh clipping
+            if (lifted > 0.82f) {
+                val excess = (lifted - 0.82f) / 0.18f
+                lifted = 0.82f + 0.18f * (excess / (1f + 0.35f * excess))
+            }
+            if (brandMode == BrandMode.OPPO && x < 0.15f) {
+                // Keep Hasselblad deep-shadow blacks rich rather than milky gray
+                lifted *= 0.84f + 0.16f * (x / 0.15f)
+            }
+            (lifted * 255f).coerceIn(0f, 255f)
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val stripRows = 96
+        val bufDark = IntArray(w * stripRows)
+        val bufMid = IntArray(w * stripRows)
+        val bufBrightA = IntArray(w * stripRows)
+        val bufBrightB = IntArray(w * stripRows)
+        val outRow = IntArray(w * stripRows)
+
+        val maxShadowWeight = when (brandMode) {
+            BrandMode.IPHONE -> 0.56f
+            BrandMode.GALAXY -> 0.62f
+            BrandMode.OPPO -> 0.36f
+        }
+
+        var y = 0
+        while (y < h) {
+            val count = min(stripRows, h - y)
+            bDark.getPixels(bufDark, 0, w, 0, y, w, count)
+            bMid.getPixels(bufMid, 0, w, 0, y, w, count)
+            bBrightA.getPixels(bufBrightA, 0, w, 0, y, w, count)
+            bBrightB.getPixels(bufBrightB, 0, w, 0, y, w, count)
+
+            val total = w * count
+            for (i in 0 until total) {
+                val pD = bufDark[i]
+                val pM = bufMid[i]
+                val pA = bufBrightA[i]
+                val pB = bufBrightB[i]
+
+                val rM = (pM shr 16) and 0xFF
+                val gM = (pM shr 8) and 0xFF
+                val bM = pM and 0xFF
+                val lumaM = (0.2126f * rM + 0.7152f * gM + 0.0722f * bM) / 255f
+
+                // Noise-reduced average of the two +2 EV frames
+                val rS = (((pA shr 16) and 0xFF) + ((pB shr 16) and 0xFF)) * 0.5f
+                val gS = (((pA shr 8) and 0xFF) + ((pB shr 8) and 0xFF)) * 0.5f
+                val bS = ((pA and 0xFF) + (pB and 0xFF)) * 0.5f
+                val lumaS = (0.2126f * rS + 0.7152f * gS + 0.0722f * bS) / 255f
+
+                // Highlight protection triggered when either anchor or bright frame nears clipping
+                val highRef = max(lumaM, lumaS * 0.85f)
+                val wDark = ((highRef - 0.54f) / 0.42f).coerceIn(0f, 0.72f)
+                val wShadow = ((0.42f - lumaM) / 0.42f).coerceIn(0f, maxShadowWeight)
+                val wMid = (1.0f - wDark * 0.75f - wShadow * 0.65f).coerceAtLeast(0.24f)
+                val invSum = 1f / (wDark + wMid + wShadow)
+
+                val rD = (pD shr 16) and 0xFF
+                val gD = (pD shr 8) and 0xFF
+                val bD = pD and 0xFF
+
+                var r = (rD * wDark + rM * wMid + rS * wShadow) * invSum
+                var g = (gD * wDark + gM * wMid + gS * wShadow) * invSum
+                var bl = (bD * wDark + bM * wMid + bS * wShadow) * invSum
+
+                // Apply tone-mapping LUT
+                r = toneLut[r.roundToInt().coerceIn(0, 255)]
+                g = toneLut[g.roundToInt().coerceIn(0, 255)]
+                bl = toneLut[bl.roundToInt().coerceIn(0, 255)]
+
+                // Apply subtle flagship color tuning (warm iPhone / vivid Galaxy / natural deep-shadow Oppo)
+                val lumaOut = 0.2126f * r + 0.7152f * g + 0.0722f * bl
+                r = (lumaOut + (r - lumaOut) * satBoost) * warmR
+                g = (lumaOut + (g - lumaOut) * satBoost) * warmG
+                bl = (lumaOut + (bl - lumaOut) * satBoost) * warmB
+
+                outRow[i] = (0xFF shl 24) or
+                    (r.roundToInt().coerceIn(0, 255) shl 16) or
+                    (g.roundToInt().coerceIn(0, 255) shl 8) or
+                    bl.roundToInt().coerceIn(0, 255)
             }
 
             out.setPixels(outRow, 0, w, 0, y, w, count)

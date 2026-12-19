@@ -33,8 +33,8 @@ enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"),
     NIGHT("NIGHT"),
+    NIGHT_PLUS("NIGHT+"),
     VIDEO("VIDEO"),
-    PANORAMA("PANO"),
     BURST("BURST")
 }
 
@@ -154,13 +154,8 @@ data class CameraUiState(
     val recordingElapsedSec: Int = 0,
     val isNightCapturing: Boolean = false,
     val nightFusionProgress: Float = 0f,
-    val isPanoramaCapturing: Boolean = false,
-    val panoramaProgress: Float = 0f,
-    val panoramaFrameCount: Int = 0,
-    val panoramaYawDegrees: Float = 0f,
-    val panoramaMaxDegrees: Float = 240f,
-    val panoramaWarning: String? = null,
-    val panoramaDirectionRight: Boolean = true,
+    val isNightPlusCapturing: Boolean = false,
+    val nightPlusProgress: Float = 0f,
     val isBurstCapturing: Boolean = false,
     val burstShotCount: Int = 0,
     val burstMaxShots: Int = 20,
