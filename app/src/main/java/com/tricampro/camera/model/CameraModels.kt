@@ -142,6 +142,8 @@ data class CameraUiState(
     val activeLens: LensOption = LensOption.MAIN,
     val currentZoom: Float = 1.0f,
     val isFrontCamera: Boolean = false,
+    val isUsingDirectCamera2Ultrawide: Boolean = false,
+    val directUltrawideCameraId: String? = null,
     val flashState: FlashState = FlashState.OFF,
     val isRecording: Boolean = false,
     val recordingElapsedSec: Int = 0,

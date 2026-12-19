@@ -42,7 +42,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
@@ -93,8 +92,8 @@ fun ShutterAndLensBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LensOption.entries.forEach { lens ->
-                    val lensAvailable = lens != LensOption.ULTRAWIDE || state.hardwareInfo.hasPhysicalUltrawide
-                    val active = state.activeLens == lens && lensAvailable
+                    // Always keep 0.5x enabled and clickable (falls back directly to Camera2 ID "2"/"50"/"51" on Galaxy A30)
+                    val active = state.activeLens == lens
                     val label = if (active && state.currentZoom != lens.zoomRatio && lens != LensOption.ULTRAWIDE) {
                         String.format(Locale.US, "%.1fx", state.currentZoom)
                     } else {
@@ -103,10 +102,9 @@ fun ShutterAndLensBar(
                     Box(
                         modifier = Modifier
                             .size(34.dp)
-                            .alpha(if (lensAvailable) 1f else 0.30f)
                             .clip(CircleShape)
                             .background(if (active) accent else Color.Transparent)
-                            .clickable(enabled = lensAvailable) { onSelectLens(lens) },
+                            .clickable { onSelectLens(lens) },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(

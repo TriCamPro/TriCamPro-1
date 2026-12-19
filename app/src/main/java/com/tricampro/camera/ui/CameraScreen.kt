@@ -1,5 +1,6 @@
 package com.tricampro.camera.ui
 
+import android.view.TextureView
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +26,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tricampro.camera.ui.components.ModeControlsOverlay
@@ -45,6 +49,22 @@ fun CameraScreen(viewModel: CameraViewModel) {
     var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
+    // Ensure direct Camera2 ultrawide session is cleanly paused/resumed with app lifecycle
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> viewModel.pauseDirectCameraIfActive()
+                Lifecycle.Event.ON_RESUME -> viewModel.resumeDirectCameraIfActive()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.pauseDirectCameraIfActive()
+        }
+    }
+
     // Non-blocking shutter flash animation triggered instantly on every tap
     val flashAlpha = remember { Animatable(0f) }
     LaunchedEffect(state.shutterFlashId) {
@@ -63,7 +83,6 @@ fun CameraScreen(viewModel: CameraViewModel) {
             modifier = Modifier.fillMaxSize()
         ) {
             // 1. Prominent Top Toggle Bar (iPhone 18 Pro Max / Galaxy S26 Ultra / Oppo Find X10 Pro Max) + Settings Gear
-            //    Explicit zIndex(10f) + statusBars & displayCutout inset padding keep it always visible and clickable.
             TopModeSwitcherBar(
                 activeMode = state.brandMode,
                 flashState = state.flashState,
@@ -76,7 +95,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 modifier = Modifier.zIndex(10f)
             )
 
-            // 2. Live Hardware-Accelerated CameraX Viewfinder (clipped & strictly behind top/bottom chrome)
+            // 2. Live Viewfinder (CameraX PreviewView + Direct Camera2 TextureView fallback for Galaxy A30 0.5x)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -85,10 +104,13 @@ fun CameraScreen(viewModel: CameraViewModel) {
                     .clipToBounds()
                     .background(Color.Black)
                     .onSizeChanged { viewfinderSize = it }
-                    .pointerInput(Unit) {
+                    .pointerInput(state.isUsingDirectCamera2Ultrawide) {
                         detectTapGestures { offset ->
-                            val pv = previewViewRef ?: return@detectTapGestures
-                            val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+                            val point = if (state.isUsingDirectCamera2Ultrawide) {
+                                null
+                            } else {
+                                previewViewRef?.meteringPointFactory?.createPoint(offset.x, offset.y)
+                            }
                             val nx = offset.x / viewfinderSize.width.coerceAtLeast(1).toFloat()
                             val ny = offset.y / viewfinderSize.height.coerceAtLeast(1).toFloat()
                             viewModel.triggerTapToFocus(point, nx, ny)
@@ -102,6 +124,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
                         }
                     }
             ) {
+                // Keep CameraX PreviewView mounted so switching back from direct 0.5x Camera2 to 1.0x/front is instant
                 AndroidView(
                     factory = { ctx ->
                         PreviewView(ctx).apply {
@@ -113,6 +136,22 @@ fun CameraScreen(viewModel: CameraViewModel) {
                     },
                     modifier = Modifier.fillMaxSize()
                 )
+
+                // Direct Camera2 TextureView rendered cleanly above PreviewView when 0.5x uses hidden ID "2"/"50"/"51"
+                if (state.isUsingDirectCamera2Ultrawide) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                viewModel.attachUltrawideTextureView(this)
+                            }
+                        },
+                        onRelease = {
+                            viewModel.detachUltrawideTextureView()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
 
                 ViewfinderOverlays(state = state)
 
@@ -144,7 +183,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
             }
 
-            // 4. Real Lens Switcher (0.5x physical only), Capture Mode Tabs, Gallery Thumbnail & Non-Blocking Shutter
+            // 4. Always-Enabled Lens Switcher (0.5x always clickable), Capture Mode Tabs, Gallery Thumbnail & Non-Blocking Shutter
             Box(modifier = Modifier.zIndex(9f)) {
                 ShutterAndLensBar(
                     state = state,
@@ -180,6 +219,8 @@ fun CameraScreen(viewModel: CameraViewModel) {
             activeFolderDisplay = state.activeSaveFolderDisplay,
             accentColor = Color(state.brandMode.accentHex),
             onDeleteItem = viewModel::deleteMediaItem,
+            onDeleteItems = viewModel::deleteMediaItems,
+            onBatchDeleteConfirmed = viewModel::onBatchDeleteConfirmed,
             onDismiss = { showMediaPreview = false }
         )
     }

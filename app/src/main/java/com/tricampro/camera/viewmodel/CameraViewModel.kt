@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -46,6 +47,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.tricampro.camera.camera.Camera2ProControls
+import com.tricampro.camera.camera.DirectUltrawideCamera2Controller
 import com.tricampro.camera.camera.GlCameraEffectProcessor
 import com.tricampro.camera.camera.HorizonSensorManager
 import com.tricampro.camera.camera.LensManager
@@ -140,6 +142,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
+    private val directUltrawide = DirectUltrawideCamera2Controller(appContext) { activeId, isFixedFocus, err ->
+        viewModelScope.launch {
+            if (activeId != null) {
+                _uiState.update {
+                    it.copy(
+                        isUsingDirectCamera2Ultrawide = true,
+                        directUltrawideCameraId = activeId,
+                        hardwareInfo = it.hardwareInfo.copy(
+                            hasPhysicalUltrawide = true,
+                            ultrawideCameraId = activeId,
+                            ultrawideIsFixedFocus = isFixedFocus,
+                            activeCameraIsFixedFocus = isFixedFocus
+                        )
+                    )
+                }
+                showTransientBanner("0.5x Ultrawide · Camera2 ID $activeId")
+            } else if (err != null) {
+                _uiState.update {
+                    it.copy(
+                        isUsingDirectCamera2Ultrawide = false,
+                        directUltrawideCameraId = null,
+                        activeLens = LensOption.MAIN,
+                        currentZoom = 1.0f,
+                        statusBanner = err
+                    )
+                }
+                rebindIfReady()
+            }
+        }
+    }
+
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
@@ -150,6 +183,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var statusClearJob: Job? = null
     private var lastSurfaceProvider: Preview.SurfaceProvider? = null
     private var lastLifecycleOwner: LifecycleOwner? = null
+    private var directTextureViewRef: TextureView? = null
     private var initializedGallery = false
 
     init {
@@ -207,21 +241,46 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val state = _uiState.value
+
+            // Handle 0.5x Ultrawide: try CameraX first, else cleanly unbind CameraX and open direct Camera2 (ID "2" -> "50" -> "51")
+            if (!state.isFrontCamera && state.activeLens == LensOption.ULTRAWIDE && state.captureMode != CaptureMode.VIDEO) {
+                val cameraXWide = lensManager.findCameraXExposedUltrawide(provider)
+                if (cameraXWide == null) {
+                    provider.unbindAll()
+                    boundCamera = null
+                    imageCapture = null
+                    videoCapture = null
+                    directUltrawide.updateFilterColorMatrix(state.activeFilter.colorMatrix)
+                    directUltrawide.updateFlashState(state.flashState)
+                    _uiState.update {
+                        it.copy(
+                            isUsingDirectCamera2Ultrawide = true,
+                            directUltrawideCameraId = it.hardwareInfo.ultrawideCameraId
+                        )
+                    }
+                    directTextureViewRef?.let { tv ->
+                        directUltrawide.start(tv, preferredCameraId = state.hardwareInfo.ultrawideCameraId)
+                    }
+                    return@launch
+                }
+            }
+
+            // Switching to 1.0x/tele/front or CameraX-exposed ultrawide: close any direct Camera2 session first
+            if (directUltrawide.isRunning() || state.isUsingDirectCamera2Ultrawide) {
+                directUltrawide.stop()
+                _uiState.update {
+                    it.copy(
+                        isUsingDirectCamera2Ultrawide = false,
+                        directUltrawideCameraId = null
+                    )
+                }
+            }
+
             val resolved = lensManager.resolveLens(
                 provider = provider,
                 targetLens = state.activeLens,
                 isFrontCamera = state.isFrontCamera
             )
-
-            // If user requested 0.5x but device exposes no secondary rear camera at all, stay cleanly on 1.0x
-            if (!state.isFrontCamera && state.activeLens == LensOption.ULTRAWIDE && !resolved.usingPhysicalUltrawide) {
-                _uiState.update {
-                    it.copy(
-                        activeLens = LensOption.MAIN,
-                        currentZoom = 1.0f
-                    )
-                }
-            }
 
             val resolutionSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
@@ -302,18 +361,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     provider.unbindAll()
                     provider.bindToLifecycle(lifecycleOwner, resolved.selector, useCaseGroupBuilder.build())
                 } catch (_: Throwable) {
-                    // If secondary ultrawide Camera2 ID failed to bind, revert cleanly to main 1.0x lens
-                    if (state.activeLens == LensOption.ULTRAWIDE && !state.isFrontCamera) {
-                        val fallbackResolved = lensManager.resolveLens(provider, LensOption.MAIN, false)
+                    // If CameraX ultrawide bind failed, fall back directly to Camera2 ID "2" -> "50" -> "51"
+                    if (state.activeLens == LensOption.ULTRAWIDE && !state.isFrontCamera && state.captureMode != CaptureMode.VIDEO) {
+                        provider.unbindAll()
+                        boundCamera = null
+                        imageCapture = null
+                        videoCapture = null
+                        directUltrawide.updateFilterColorMatrix(state.activeFilter.colorMatrix)
+                        directUltrawide.updateFlashState(state.flashState)
                         _uiState.update {
                             it.copy(
-                                activeLens = LensOption.MAIN,
-                                currentZoom = 1.0f,
-                                statusBanner = "Ultrawide ID ${resolved.cameraId} blocked by HAL"
+                                isUsingDirectCamera2Ultrawide = true,
+                                directUltrawideCameraId = resolved.cameraId
                             )
                         }
-                        provider.unbindAll()
-                        provider.bindToLifecycle(lifecycleOwner, fallbackResolved.selector, useCaseGroupBuilder.build())
+                        directTextureViewRef?.let { tv ->
+                            directUltrawide.start(tv, preferredCameraId = resolved.cameraId)
+                        }
+                        return@launch
                     } else {
                         return@launch
                     }
@@ -334,6 +399,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val owner = lastLifecycleOwner ?: return
         val provider = lastSurfaceProvider ?: return
         bindCamera(owner, provider)
+    }
+
+    fun attachUltrawideTextureView(textureView: TextureView) {
+        directTextureViewRef = textureView
+        val s = _uiState.value
+        if (s.isUsingDirectCamera2Ultrawide && !s.isFrontCamera && s.activeLens == LensOption.ULTRAWIDE) {
+            directUltrawide.updateFilterColorMatrix(s.activeFilter.colorMatrix)
+            directUltrawide.updateFlashState(s.flashState)
+            directUltrawide.start(textureView, preferredCameraId = s.directUltrawideCameraId ?: s.hardwareInfo.ultrawideCameraId)
+        }
+    }
+
+    fun detachUltrawideTextureView() {
+        directTextureViewRef = null
+        directUltrawide.stop()
+    }
+
+    fun pauseDirectCameraIfActive() {
+        if (directUltrawide.isRunning()) {
+            directUltrawide.stop()
+        }
+    }
+
+    fun resumeDirectCameraIfActive() {
+        val s = _uiState.value
+        val tv = directTextureViewRef
+        if (s.isUsingDirectCamera2Ultrawide && !s.isFrontCamera && s.activeLens == LensOption.ULTRAWIDE && tv != null && !directUltrawide.isRunning()) {
+            directUltrawide.updateFilterColorMatrix(s.activeFilter.colorMatrix)
+            directUltrawide.updateFlashState(s.flashState)
+            directUltrawide.start(tv, preferredCameraId = s.directUltrawideCameraId ?: s.hardwareInfo.ultrawideCameraId)
+        }
     }
 
     private fun mapFlashMode(flash: FlashState): Int = when (flash) {
@@ -378,6 +474,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             focusNormalized = s.focusPointNormalized ?: (0.5f to 0.5f),
             digitalZoomCrop = hybridScale
         )
+        if (s.isUsingDirectCamera2Ultrawide) {
+            directUltrawide.updateFilterColorMatrix(filter.colorMatrix)
+        }
     }
 
     fun selectBrandMode(mode: BrandMode) {
@@ -392,6 +491,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun selectCaptureMode(mode: CaptureMode) {
         if (_uiState.value.isRecording) return
         val prevMode = _uiState.value.captureMode
+        if (mode == CaptureMode.VIDEO && _uiState.value.isUsingDirectCamera2Ultrawide) {
+            directUltrawide.stop()
+            _uiState.update {
+                it.copy(
+                    captureMode = mode,
+                    activeLens = LensOption.MAIN,
+                    currentZoom = 1.0f,
+                    isUsingDirectCamera2Ultrawide = false,
+                    directUltrawideCameraId = null,
+                    statusBanner = "Video uses main 1.0x lens"
+                )
+            }
+            rebindIfReady()
+            return
+        }
         _uiState.update { it.copy(captureMode = mode) }
         if ((prevMode == CaptureMode.VIDEO) != (mode == CaptureMode.VIDEO)) {
             rebindIfReady()
@@ -405,11 +519,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectLens(lens: LensOption) {
         if (_uiState.value.isRecording) return
-        if (lens == LensOption.ULTRAWIDE && !_uiState.value.hardwareInfo.hasPhysicalUltrawide) {
-            return
-        }
 
         val prevLens = _uiState.value.activeLens
+        val wasDirect = _uiState.value.isUsingDirectCamera2Ultrawide
         _uiState.update {
             it.copy(
                 activeLens = lens,
@@ -419,9 +531,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val switchingPhysicalWide = (prevLens == LensOption.ULTRAWIDE) != (lens == LensOption.ULTRAWIDE)
-        if (switchingPhysicalWide) {
+        if (switchingPhysicalWide || (wasDirect && lens != LensOption.ULTRAWIDE)) {
+            if (lens != LensOption.ULTRAWIDE) {
+                directUltrawide.stop()
+                _uiState.update {
+                    it.copy(
+                        isUsingDirectCamera2Ultrawide = false,
+                        directUltrawideCameraId = null
+                    )
+                }
+            }
             rebindIfReady()
-        } else {
+        } else if (!wasDirect) {
             boundCamera?.let { applyZoomToCamera(it, lens.zoomRatio, lens.zoomRatio) }
             syncGlUniforms()
         }
@@ -451,11 +572,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleFrontBackCamera() {
         if (_uiState.value.isRecording) return
+        if (directUltrawide.isRunning() || _uiState.value.isUsingDirectCamera2Ultrawide) {
+            directUltrawide.stop()
+        }
         _uiState.update {
             it.copy(
                 isFrontCamera = !it.isFrontCamera,
                 activeLens = LensOption.MAIN,
-                currentZoom = 1.0f
+                currentZoom = 1.0f,
+                isUsingDirectCamera2Ultrawide = false,
+                directUltrawideCameraId = null
             )
         }
         rebindIfReady()
@@ -469,16 +595,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         _uiState.update { it.copy(flashState = next) }
         imageCapture?.flashMode = mapFlashMode(next)
+        directUltrawide.updateFlashState(next)
     }
 
-    fun triggerTapToFocus(meteringPoint: MeteringPoint, normalizedX: Float, normalizedY: Float) {
+    fun triggerTapToFocus(meteringPoint: MeteringPoint?, normalizedX: Float, normalizedY: Float) {
         val s = _uiState.value
-        val onFixedFocusUltrawide = !s.isFrontCamera &&
-            s.activeLens == LensOption.ULTRAWIDE &&
-            s.hardwareInfo.ultrawideIsFixedFocus
+        val onFixedFocusUltrawide = s.isUsingDirectCamera2Ultrawide ||
+            (!s.isFrontCamera &&
+                s.activeLens == LensOption.ULTRAWIDE &&
+                s.hardwareInfo.ultrawideIsFixedFocus)
         val isFixedFocusSensor = onFixedFocusUltrawide || s.hardwareInfo.activeCameraIsFixedFocus
 
-        if (isFixedFocusSensor) {
+        if (isFixedFocusSensor || meteringPoint == null) {
             // Skip CameraX AF/AE focus-metering on fixed-focus 5MP ultrawide sensors (Galaxy A30)
             if (s.captureMode == CaptureMode.PORTRAIT) {
                 _uiState.update {
@@ -627,6 +755,68 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.captureMode == CaptureMode.VIDEO) {
             toggleVideoRecording()
+            return
+        }
+
+        // Direct Camera2 ultrawide capture (ImageReader, fixed-focus, feeds exact same save pipeline!)
+        if (state.isUsingDirectCamera2Ultrawide) {
+            _uiState.update { it.copy(shutterFlashId = System.nanoTime()) }
+            if (state.shutterSoundEnabled) {
+                ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
+            }
+            val capturedAtMs = System.currentTimeMillis()
+            val seq = captureSequence.incrementAndGet()
+
+            if (state.captureMode == CaptureMode.NIGHT) {
+                if (state.isNightCapturing) return
+                _uiState.update { it.copy(isNightCapturing = true, nightFusionProgress = 0f, statusBanner = null) }
+                viewModelScope.launch {
+                    try {
+                        val evs = listOf(-2, 0, if (state.brandMode == BrandMode.OPPO) 1 else 2)
+                        val frames = mutableListOf<ByteArray>()
+                        for ((idx, ev) in evs.withIndex()) {
+                            _uiState.update { it.copy(nightFusionProgress = (idx + 0.5f) / evs.size) }
+                            frames += captureDirectUltrawideBytes(ev)
+                        }
+                        val location = getLastKnownLocationSafe()
+                        enqueueSaveJob(
+                            PendingPhotoJob.NightFusion(
+                                bracketFrames = frames,
+                                snapshot = state,
+                                hwMaxZoom = 1.0f,
+                                capturedAtMs = capturedAtMs,
+                                sequence = seq,
+                                location = location
+                            )
+                        )
+                    } catch (e: Throwable) {
+                        showTransientBanner("Ultrawide night capture failed: ${e.localizedMessage ?: "Busy"}")
+                    } finally {
+                        _uiState.update { it.copy(isNightCapturing = false, nightFusionProgress = 0f) }
+                    }
+                }
+                return
+            }
+
+            directUltrawide.captureJpeg(exposureCompensationSteps = 0) { result ->
+                result.onSuccess { bytes ->
+                    val location = getLastKnownLocationSafe()
+                    enqueueSaveJob(
+                        PendingPhotoJob.Single(
+                            jpegBytes = bytes,
+                            snapshot = state,
+                            hwMaxZoom = 1.0f,
+                            capturedAtMs = capturedAtMs,
+                            sequence = seq,
+                            location = location
+                        )
+                    )
+                }.onFailure { err ->
+                    viewModelScope.launch {
+                        showTransientBanner("Ultrawide capture failed: ${err.localizedMessage ?: "Busy"}")
+                    }
+                }
+            }
             return
         }
 
@@ -825,6 +1015,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         return frames
     }
+
+    private suspend fun captureDirectUltrawideBytes(evSteps: Int): ByteArray =
+        suspendCancellableCoroutine { cont ->
+            directUltrawide.captureJpeg(exposureCompensationSteps = evSteps) { result ->
+                result.onSuccess { cont.resume(it) }
+                    .onFailure { cont.resumeWithException(it) }
+            }
+        }
 
     private suspend fun captureJpegBytes(capture: ImageCapture): ByteArray =
         suspendCancellableCoroutine { cont ->
@@ -1254,18 +1452,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteMediaItem(item: GalleryMediaItem) {
-        ioScope.launch {
-            val deleted = runCatching {
-                if (item.isSafDocument) {
-                    DocumentsContract.deleteDocument(appContext.contentResolver, item.uri)
-                } else {
-                    appContext.contentResolver.delete(item.uri, null, null) > 0
-                }
-            }.getOrDefault(false)
+        deleteMediaItems(listOf(item))
+    }
 
-            if (deleted) {
+    fun deleteMediaItems(items: List<GalleryMediaItem>) {
+        if (items.isEmpty()) return
+        ioScope.launch {
+            val deletedUris = mutableSetOf<String>()
+            for (item in items) {
+                val ok = runCatching {
+                    if (item.isSafDocument) {
+                        DocumentsContract.deleteDocument(appContext.contentResolver, item.uri)
+                    } else {
+                        appContext.contentResolver.delete(item.uri, null, null) > 0
+                    }
+                }.getOrDefault(false)
+                if (ok) {
+                    deletedUris += item.uri.toString()
+                }
+            }
+
+            if (deletedUris.isNotEmpty()) {
                 _uiState.update { current ->
-                    val updated = current.galleryItems.filterNot { it.uri == item.uri }
+                    val updated = current.galleryItems.filterNot { it.uri.toString() in deletedUris }
                     val latest = updated.firstOrNull()
                     current.copy(
                         galleryItems = updated,
@@ -1273,15 +1482,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         lastCapturedIsVideo = latest?.isVideo ?: false
                     )
                 }
-                showTransientBanner("Deleted ${item.displayName}")
+                showTransientBanner(
+                    if (deletedUris.size == 1) "Deleted 1 item" else "Deleted ${deletedUris.size} items"
+                )
             } else {
-                showTransientBanner("Could not delete item")
+                showTransientBanner("Could not delete selected items")
             }
+            loadAllCapturedMedia()
         }
+    }
+
+    fun onBatchDeleteConfirmed(count: Int) {
+        showTransientBanner(if (count == 1) "Deleted 1 item" else "Deleted $count items")
+        refreshGallery()
     }
 
     override fun onCleared() {
         super.onCleared()
+        directUltrawide.release()
         runCatching { activeVideoPfd?.close() }
         horizonSensor.stop()
         glProcessor.release()

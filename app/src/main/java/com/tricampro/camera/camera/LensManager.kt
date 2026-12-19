@@ -238,6 +238,62 @@ class LensManager(private val context: Context) {
             .build()
     }
 
+    /**
+     * Returns a ResolvedLensSelection ONLY if CameraX itself exposes and can bind a secondary
+     * rear ultrawide lens (or logical multi-cam with minZoom < 0.85x). Returns null on devices
+     * like Samsung Galaxy A30 where firmware hides Camera ID "2" from CameraX so the caller can
+     * immediately switch to DirectUltrawideCamera2Controller.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    fun findCameraXExposedUltrawide(provider: ProcessCameraProvider): ResolvedLensSelection? {
+        val (rearLenses, _) = discoverRearLenses(provider)
+        val main = findMainRearLens(rearLenses) ?: return null
+
+        val secondaryCandidates = rearLenses
+            .filter { it.cameraId != main.cameraId }
+            .filter { cand ->
+                val shorterThanMain = cand.focalLengthMm < main.focalLengthMm * 0.82f
+                val ultrawideFocalRange = cand.focalLengthMm in 1.0f..2.6f
+                val lowIntrinsicZoom = cand.intrinsicZoomRatio < 0.85f
+                val knownSamsungWide = cand.cameraId in SAMSUNG_ULTRAWIDE_PROBE_IDS &&
+                    cand.focalLengthMm <= main.focalLengthMm
+                shorterThanMain || ultrawideFocalRange || lowIntrinsicZoom || knownSamsungWide
+            }
+            .sortedWith(compareBy<RearLensDescriptor> { it.cameraInfo == null }.thenBy { it.focalLengthMm })
+
+        for (candidate in secondaryCandidates) {
+            val strictSelector = buildExactSelectorForCameraId(candidate.cameraId)
+            if (runCatching { provider.hasCamera(strictSelector) }.getOrDefault(false)) {
+                return ResolvedLensSelection(
+                    selector = strictSelector,
+                    cameraId = candidate.cameraId,
+                    initialZoomRatio = 1.0f,
+                    usingPhysicalUltrawide = true,
+                    isFixedFocus = candidate.isFixedFocus
+                )
+            }
+        }
+
+        // Check logical multi-camera wrapping an ultrawide sub-sensor with hardware minZoom < 0.85x
+        val logicalWide = rearLenses.firstOrNull {
+            it.isLogicalMultiCam &&
+                it.cameraInfo != null &&
+                (it.cameraInfo.zoomState.value?.minZoomRatio ?: 1.0f) < 0.85f
+        }
+        if (logicalWide != null) {
+            val minHw = (logicalWide.cameraInfo?.zoomState?.value?.minZoomRatio ?: 0.5f).coerceAtMost(1.0f)
+            return ResolvedLensSelection(
+                selector = buildExactSelectorForCameraId(logicalWide.cameraId),
+                cameraId = logicalWide.cameraId,
+                initialZoomRatio = minHw,
+                usingPhysicalUltrawide = true,
+                isFixedFocus = logicalWide.isFixedFocus
+            )
+        }
+
+        return null
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     fun resolveLens(
         provider: ProcessCameraProvider,

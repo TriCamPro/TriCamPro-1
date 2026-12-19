@@ -1,5 +1,6 @@
 package com.tricampro.camera.ui.components
 
+import android.app.Activity
 import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Bitmap
@@ -7,15 +8,20 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
-import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +31,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GridView
@@ -66,8 +72,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,11 +104,13 @@ private data class MediaExifDetails(
 
 /**
  * Full-screen In-App Gallery & Swipe Viewer for TriCam Pro.
- * - Displays all photos and videos in the active save folder sorted newest-first.
- * - Grid view uses a bounded 16MB LRU thumbnail cache tuned for Samsung Galaxy A30 (3GB RAM).
- * - Tapping any item opens a full-screen HorizontalPager swipe viewer with Delete,
- *   Open in System Gallery/Google Photos, and EXIF/camera-mode details.
+ * - Normal mode: Tap any thumbnail to open the full-screen HorizontalPager swipe viewer.
+ * - Selection mode: Long-press any thumbnail to enter gallery-style multi-select with
+ *   Cancel (X), live selected count, Select All / Deselect All, and batch Delete using
+ *   Android 11+ (API 30+) MediaStore.createDeleteRequest for MediaStore items and
+ *   batched DocumentsContract deletes for custom SAF folder items.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun QuickMediaPreviewDialog(
     items: List<GalleryMediaItem>,
@@ -108,22 +118,57 @@ fun QuickMediaPreviewDialog(
     activeFolderDisplay: String,
     accentColor: Color,
     onDeleteItem: (GalleryMediaItem) -> Unit,
+    onDeleteItems: (List<GalleryMediaItem>) -> Unit,
+    onBatchDeleteConfirmed: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     var selectedPagerIndex by remember { mutableStateOf<Int?>(null) }
     var itemPendingDelete by remember { mutableStateOf<GalleryMediaItem?>(null) }
+    var batchPendingDelete by remember { mutableStateOf<List<GalleryMediaItem>?>(null) }
     var showExifPanel by remember { mutableStateOf(false) }
 
-    // Safe 16MB thumbnail cache so scrolling rapid burst shots stays silky smooth on Galaxy A30
+    // Multi-select state keyed by URI string
+    var selectedUriStrings by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingSafAfterSystemDelete by remember { mutableStateOf<List<GalleryMediaItem>>(emptyList()) }
+    var pendingSystemDeleteCount by remember { mutableStateOf(0) }
+    val isSelectionMode = selectedUriStrings.isNotEmpty()
+
+    // Android 11+ (API 30+) single-popup batch delete request for MediaStore items
+    val batchDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val safRemainder = pendingSafAfterSystemDelete
+        val requestedCount = pendingSystemDeleteCount
+        pendingSafAfterSystemDelete = emptyList()
+        pendingSystemDeleteCount = 0
+
+        if (result.resultCode == Activity.RESULT_OK) {
+            selectedUriStrings = emptySet()
+            if (safRemainder.isNotEmpty()) {
+                onDeleteItems(safRemainder)
+            }
+            onBatchDeleteConfirmed(requestedCount + safRemainder.size)
+        } else if (safRemainder.isNotEmpty()) {
+            // If user canceled MediaStore delete, still clear pending list cleanly
+            selectedUriStrings = emptySet()
+        }
+    }
+
+    // Safe 16MB thumbnail cache tuned for Galaxy A30 (3GB RAM)
     val thumbCache = remember {
         object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
         }
     }
 
-    // Clamp selected index cleanly after deletion
-    LaunchedEffect(items.size) {
+    // Keep pager index and selections valid when the folder list updates
+    LaunchedEffect(items) {
+        val validKeys = items.map { it.uri.toString() }.toSet()
+        if (selectedUriStrings.any { it !in validKeys }) {
+            selectedUriStrings = selectedUriStrings.intersect(validKeys)
+        }
         val current = selectedPagerIndex
         if (current != null) {
             if (items.isEmpty()) {
@@ -135,8 +180,39 @@ fun QuickMediaPreviewDialog(
         }
     }
 
+    fun launchBatchDelete(targets: List<GalleryMediaItem>) {
+        if (targets.isEmpty()) return
+        val mediaStoreItems = targets.filter { !it.isSafDocument }
+        val safItems = targets.filter { it.isSafDocument }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaStoreItems.isNotEmpty()) {
+            val launched = runCatching {
+                val pendingIntent = MediaStore.createDeleteRequest(
+                    context.contentResolver,
+                    mediaStoreItems.map { it.uri }
+                )
+                pendingSafAfterSystemDelete = safItems
+                pendingSystemDeleteCount = mediaStoreItems.size
+                val req = IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                batchDeleteLauncher.launch(req)
+                true
+            }.getOrDefault(false)
+
+            if (launched) return
+        }
+
+        // Confirmation dialog fallback for SAF custom folders or if createDeleteRequest is unavailable
+        batchPendingDelete = targets
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (isSelectionMode && selectedPagerIndex == null) {
+                selectedUriStrings = emptySet()
+            } else {
+                onDismiss()
+            }
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Box(
@@ -152,7 +228,6 @@ fun QuickMediaPreviewDialog(
                     pageCount = { items.size }
                 )
 
-                // Keep parent index synced with swipes
                 LaunchedEffect(pagerState.currentPage) {
                     selectedPagerIndex = pagerState.currentPage
                 }
@@ -228,9 +303,7 @@ fun QuickMediaPreviewDialog(
                             PagerMediaPage(
                                 item = item,
                                 accentColor = accentColor,
-                                onOpenExternal = {
-                                    openInSystemGallery(context, item)
-                                }
+                                onOpenExternal = { openInSystemGallery(context, item) }
                             )
                         }
 
@@ -258,7 +331,7 @@ fun QuickMediaPreviewDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(Color(0xEE0A0C12))
-                            .border(1.dp, TriCamColors.BorderHairline, RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp))
+                            .border(1.dp, TriCamColors.BorderHairline, RoundedCornerShape(0.dp))
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
@@ -284,50 +357,108 @@ fun QuickMediaPreviewDialog(
                     }
                 }
             } else {
-                // Multi-photo Thumbnail Grid View
+                // Multi-photo Thumbnail Grid View with Long-Press Multi-Select Toolbar
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
                         .navigationBarsPadding()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xF00B0D12))
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    if (isSelectionMode) {
+                        val allSelected = items.isNotEmpty() && selectedUriStrings.size == items.size
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF141824))
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            IconButton(onClick = { selectedUriStrings = emptySet() }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Cancel selection",
+                                    tint = Color.White
+                                )
+                            }
+
                             Text(
-                                text = "Captured Gallery",
+                                text = "${selectedUriStrings.size} selected",
                                 color = Color.White,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                text = "$activeFolderDisplay · ${items.size} items",
-                                color = accentColor,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+
+                            TextButton(
+                                onClick = {
+                                    selectedUriStrings = if (allSelected) {
+                                        emptySet()
+                                    } else {
+                                        items.map { it.uri.toString() }.toSet()
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    text = if (allSelected) "Deselect All" else "Select All",
+                                    color = accentColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    val targets = items.filter { it.uri.toString() in selectedUriStrings }
+                                    launchBatchDelete(targets)
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete selected items",
+                                    tint = Color(0xFFFF5C5C)
+                                )
+                            }
                         }
-                        IconButton(onClick = { openSystemGalleryHome(context, items.firstOrNull()) }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = "Open system gallery",
-                                tint = accentColor
-                            )
-                        }
-                        IconButton(onClick = onDismiss) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close gallery",
-                                tint = Color.White
-                            )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xF00B0D12))
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Captured Gallery",
+                                    color = Color.White,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "$activeFolderDisplay · ${items.size} items",
+                                    color = accentColor,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(onClick = { openSystemGalleryHome(context, items.firstOrNull()) }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "Open system gallery",
+                                    tint = accentColor
+                                )
+                            }
+                            IconButton(onClick = onDismiss) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close gallery",
+                                    tint = Color.White
+                                )
+                            }
                         }
                     }
 
@@ -391,34 +522,79 @@ fun QuickMediaPreviewDialog(
                                     items = items,
                                     key = { _, item -> item.uri.toString() }
                                 ) { index, item ->
+                                    val key = item.uri.toString()
+                                    val isSelected = key in selectedUriStrings
                                     GalleryGridTile(
                                         item = item,
                                         thumbCache = thumbCache,
-                                        onClick = { selectedPagerIndex = index }
+                                        isSelectionMode = isSelectionMode,
+                                        isSelected = isSelected,
+                                        accentColor = accentColor,
+                                        onClick = {
+                                            if (isSelectionMode) {
+                                                selectedUriStrings = if (isSelected) {
+                                                    selectedUriStrings - key
+                                                } else {
+                                                    selectedUriStrings + key
+                                                }
+                                            } else {
+                                                selectedPagerIndex = index
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            selectedUriStrings = if (isSelected) {
+                                                selectedUriStrings - key
+                                            } else {
+                                                selectedUriStrings + key
+                                            }
+                                        }
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Bottom bar to launch system Gallery / Google Photos directly
+                    // Bottom bar: Delete Selected shortcut when in selection mode, or Open in System Gallery
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(Color(0xF00B0D12))
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
-                        Button(
-                            onClick = { openSystemGalleryHome(context, items.firstOrNull()) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = accentColor,
-                                contentColor = Color.Black
-                            )
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text("  Open in System Gallery", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        if (isSelectionMode) {
+                            Button(
+                                onClick = {
+                                    val targets = items.filter { it.uri.toString() in selectedUriStrings }
+                                    launchBatchDelete(targets)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFD93838),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = "  Delete ${selectedUriStrings.size} Selected",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        } else {
+                            Button(
+                                onClick = { openSystemGalleryHome(context, items.firstOrNull()) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = accentColor,
+                                    contentColor = Color.Black
+                                )
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Text("  Open in System Gallery", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
@@ -426,7 +602,7 @@ fun QuickMediaPreviewDialog(
         }
     }
 
-    // Delete Confirmation Dialog
+    // Single-Item Delete Confirmation Dialog (Pager viewer)
     val deleteTarget = itemPendingDelete
     if (deleteTarget != null) {
         AlertDialog(
@@ -460,13 +636,54 @@ fun QuickMediaPreviewDialog(
             }
         )
     }
+
+    // Batch Delete Confirmation Dialog (SAF custom folders / fallback)
+    val batchTargets = batchPendingDelete
+    if (batchTargets != null && batchTargets.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { batchPendingDelete = null },
+            containerColor = TriCamColors.SurfaceCard,
+            titleContentColor = Color.White,
+            textContentColor = TriCamColors.TextMuted,
+            title = {
+                Text(
+                    text = "Delete ${batchTargets.size} ${if (batchTargets.size == 1) "item" else "items"}?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text("Permanently remove the selected items from $activeFolderDisplay?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        batchPendingDelete = null
+                        selectedUriStrings = emptySet()
+                        onDeleteItems(batchTargets)
+                    }
+                ) {
+                    Text("Delete All", color = Color(0xFFFF5C5C), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { batchPendingDelete = null }) {
+                    Text("Cancel", color = Color.White)
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GalleryGridTile(
     item: GalleryMediaItem,
     thumbCache: LruCache<String, Bitmap>,
-    onClick: () -> Unit
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
     val cacheKey = item.uri.toString()
@@ -489,7 +706,15 @@ private fun GalleryGridTile(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(6.dp))
             .background(Color(0xFF161922))
-            .clickable(onClick = onClick),
+            .border(
+                width = if (isSelected) 2.dp else 0.dp,
+                color = if (isSelected) accentColor else Color.Transparent,
+                shape = RoundedCornerShape(6.dp)
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
         contentAlignment = Alignment.Center
     ) {
         val bmp = thumb
@@ -501,6 +726,15 @@ private fun GalleryGridTile(
                 modifier = Modifier.fillMaxSize()
             )
         }
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(accentColor.copy(alpha = 0.22f))
+            )
+        }
+
         if (item.isVideo) {
             Box(
                 modifier = Modifier
@@ -515,6 +749,35 @@ private fun GalleryGridTile(
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
+            }
+        }
+
+        // Checkmark / selection ring badge when in Selection Mode
+        if (isSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) accentColor else Color.Black.copy(alpha = 0.55f)
+                    )
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isSelected) accentColor else Color.White.copy(alpha = 0.9f),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = Color.Black,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
         }
     }

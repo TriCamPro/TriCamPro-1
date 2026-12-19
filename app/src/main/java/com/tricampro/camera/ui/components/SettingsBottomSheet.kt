@@ -294,11 +294,14 @@ fun SettingsBottomSheet(
                     fontFamily = FontFamily.Monospace,
                     color = TriCamColors.TextMuted
                 )
-                val ultraStatus = if (state.hardwareInfo.hasPhysicalUltrawide) {
-                    val focusTag = if (state.hardwareInfo.ultrawideIsFixedFocus) "FF" else "AF"
-                    "ID ${state.hardwareInfo.ultrawideCameraId ?: "?"} ($focusTag)"
-                } else {
-                    "Not detected"
+                val ultraStatus = when {
+                    state.isUsingDirectCamera2Ultrawide ->
+                        "Direct Cam2 ID ${state.directUltrawideCameraId ?: "?"} (FF)"
+                    state.hardwareInfo.hasPhysicalUltrawide -> {
+                        val focusTag = if (state.hardwareInfo.ultrawideIsFixedFocus) "FF" else "AF"
+                        "ID ${state.hardwareInfo.ultrawideCameraId ?: "?"} ($focusTag)"
+                    }
+                    else -> "Direct probe (2/50/51)"
                 }
                 val rearList = if (state.hardwareInfo.detectedRearCameraIds.isNotEmpty()) {
                     state.hardwareInfo.detectedRearCameraIds.joinToString(",")
