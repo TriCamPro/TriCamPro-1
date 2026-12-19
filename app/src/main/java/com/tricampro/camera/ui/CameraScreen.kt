@@ -144,7 +144,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
             }
 
-            // 4. Real Lens Switcher (0.5x physical only), Capture Mode Tabs, Thumbnail & Non-Blocking Shutter
+            // 4. Real Lens Switcher (0.5x physical only), Capture Mode Tabs, Gallery Thumbnail & Non-Blocking Shutter
             Box(modifier = Modifier.zIndex(9f)) {
                 ShutterAndLensBar(
                     state = state,
@@ -153,7 +153,8 @@ fun CameraScreen(viewModel: CameraViewModel) {
                     onShutterClick = viewModel::onShutterPressed,
                     onSwitchCamera = viewModel::toggleFrontBackCamera,
                     onOpenThumbnail = {
-                        if (state.lastCapturedUri != null) showMediaPreview = true
+                        viewModel.refreshGallery()
+                        showMediaPreview = true
                     }
                 )
             }
@@ -166,16 +167,19 @@ fun CameraScreen(viewModel: CameraViewModel) {
             onDismiss = { showSettings = false },
             onToggleWatermark = viewModel::setWatermarkEnabled,
             onSelectGridMode = viewModel::setGridMode,
-            onToggleShutterSound = viewModel::setShutterSoundEnabled
+            onToggleShutterSound = viewModel::setShutterSoundEnabled,
+            onSelectPresetFolder = viewModel::selectPresetSaveFolder,
+            onSelectCustomFolder = viewModel::selectCustomSaveFolder
         )
     }
 
-    val mediaUri = state.lastCapturedUri
-    if (showMediaPreview && mediaUri != null) {
+    if (showMediaPreview) {
         QuickMediaPreviewDialog(
-            uri = mediaUri,
-            isVideo = state.lastCapturedIsVideo,
+            items = state.galleryItems,
+            isLoading = state.isLoadingGallery,
+            activeFolderDisplay = state.activeSaveFolderDisplay,
             accentColor = Color(state.brandMode.accentHex),
+            onDeleteItem = viewModel::deleteMediaItem,
             onDismiss = { showMediaPreview = false }
         )
     }

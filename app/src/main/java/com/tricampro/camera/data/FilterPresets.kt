@@ -86,7 +86,7 @@ object FilterPresets {
                 saturation = 1.06f, contrast = 1.18f, brightness = -6f,
                 rGain = 1.02f, gGain = 1.0f, bGain = 0.99f
             ),
-            vignetteStrength = 0.14f,
+            vignetteStrength = 0.0f,
             swatchPrimary = Color(0xFF2B2B2F),
             swatchSecondary = Color(0xFFD97736)
         ),
@@ -134,7 +134,7 @@ object FilterPresets {
             colorMatrix = buildColorMatrix(
                 contrast = 1.28f, brightness = -8f, monochrome = true
             ),
-            vignetteStrength = 0.22f,
+            vignetteStrength = 0.0f,
             swatchPrimary = Color(0xFF18181B),
             swatchSecondary = Color(0xFFF4F4F5)
         )

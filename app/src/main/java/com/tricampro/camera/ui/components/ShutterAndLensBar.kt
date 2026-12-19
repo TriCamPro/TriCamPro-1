@@ -121,9 +121,9 @@ fun ShutterAndLensBar(
             }
         }
 
-        // Capture Mode Selector (PHOTO / NIGHT / VIDEO)
+        // Capture Mode Selector (PHOTO / PORTRAIT / NIGHT / VIDEO)
         Row(
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             CaptureMode.entries.forEach { mode ->
@@ -135,13 +135,13 @@ fun ShutterAndLensBar(
                 Text(
                     text = mode.label,
                     color = color,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    letterSpacing = 0.8.sp,
+                    letterSpacing = 0.6.sp,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { onSelectCaptureMode(mode) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
                 )
             }
         }
@@ -277,7 +277,7 @@ private fun ThumbnailPreviewButton(
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xFF1C2029))
             .border(1.dp, Color(0xFF2E3442), RoundedCornerShape(10.dp))
-            .clickable(enabled = uri != null, onClick = onClick),
+            .clickable(enabled = true, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         val bmp = thumbBitmap

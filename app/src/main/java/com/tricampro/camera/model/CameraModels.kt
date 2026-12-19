@@ -31,9 +31,29 @@ enum class BrandMode(
 
 enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
+    PORTRAIT("PORTRAIT"),
     NIGHT("NIGHT"),
     VIDEO("VIDEO")
 }
+
+enum class SaveFolderPreset(val label: String, val relativePath: String) {
+    DCIM_TRICAM("DCIM/TriCamPro", "DCIM/TriCamPro"),
+    DCIM_CAMERA("DCIM/Camera", "DCIM/Camera"),
+    PICTURES_TRICAM("Pictures/TriCamPro", "Pictures/TriCamPro")
+}
+
+data class GalleryMediaItem(
+    val uri: Uri,
+    val displayName: String,
+    val isVideo: Boolean,
+    val dateAddedSec: Long,
+    val relativePath: String = "",
+    val sizeBytes: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val mimeType: String = if (isVideo) "video/mp4" else "image/jpeg",
+    val isSafDocument: Boolean = false
+)
 
 enum class LensOption(val tag: String, val zoomRatio: Float, val focalLengthMm: Int) {
     ULTRAWIDE("0.5x", 0.5f, 13),
@@ -100,9 +120,12 @@ data class HardwareCapabilitiesInfo(
     val hasPhysicalUltrawide: Boolean = false,
     val ultrawideCameraId: String? = null,
     val ultrawideFocalMm: Float? = null,
+    val ultrawideIsFixedFocus: Boolean = true,
+    val activeCameraIsFixedFocus: Boolean = false,
     val mainCameraId: String = "0",
     val mainFocalMm: Float? = null,
     val detectedRearCameraIds: List<String> = emptyList(),
+    val probedCameraIds: List<String> = emptyList(),
     val supportsManualSensor: Boolean = false,
     val exposureTimeRangeNs: LongRange = 100_000L..1_000_000_000L,
     val isoRange: IntRange = 100..3200,
@@ -132,6 +155,9 @@ data class CameraUiState(
     val watermarkEnabled: Boolean = true,
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
+    val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
+    val customTreeUri: String? = null,
+    val customFolderLabel: String? = null,
 
     // iPhone 18 Pro Max controls
     val iphoneApertureFStop: Float = 1.48f, // f/1.48 to f/4.0
@@ -155,11 +181,16 @@ data class CameraUiState(
     val focusPointNormalized: Pair<Float, Float>? = null,
     val focusTriggerId: Long = 0L,
 
-    // Media & diagnostics
+    // Media & gallery
     val lastCapturedUri: Uri? = null,
     val lastCapturedIsVideo: Boolean = false,
+    val galleryItems: List<GalleryMediaItem> = emptyList(),
+    val isLoadingGallery: Boolean = false,
     val hardwareInfo: HardwareCapabilitiesInfo = HardwareCapabilitiesInfo()
 ) {
+    val activeSaveFolderDisplay: String
+        get() = customFolderLabel ?: saveFolderPath
+
     val activeFilter: FilterPreset
         get() = when (brandMode) {
             BrandMode.IPHONE -> com.tricampro.camera.data.FilterPresets.findById(iphoneStyleId)

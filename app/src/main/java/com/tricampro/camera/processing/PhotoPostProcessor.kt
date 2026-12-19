@@ -168,7 +168,9 @@ object PhotoPostProcessor {
         brandMode: BrandMode,
         iphoneApertureFStop: Float,
         focusPointNormalized: Pair<Float, Float>?,
-        hybridZoomScale: Float
+        hybridZoomScale: Float,
+        enablePortraitBokeh: Boolean = false,
+        enableVignette: Boolean = brandMode != BrandMode.IPHONE
     ): Bitmap {
         var working = source
 
@@ -211,8 +213,8 @@ object PhotoPostProcessor {
         canvas.drawBitmap(working, 0f, 0f, paint)
         if (working !== source) working.recycle()
 
-        // 4. Apply simulated variable-aperture DOF blur (iPhone 18 Pro Max f/1.48 - f/4.0)
-        val finalBitmap = if (brandMode == BrandMode.IPHONE && iphoneApertureFStop < 3.6f) {
+        // 4. Apply simulated variable-aperture DOF blur ONLY when user explicitly selects Portrait Mode
+        val finalBitmap = if (enablePortraitBokeh && brandMode == BrandMode.IPHONE && iphoneApertureFStop < 3.6f) {
             applySimulatedApertureBokeh(
                 sharpBitmap = graded,
                 fStop = iphoneApertureFStop,
@@ -222,8 +224,8 @@ object PhotoPostProcessor {
             graded
         }
 
-        // 5. Apply optical vignette if requested by filter
-        if (filter.vignetteStrength > 0.01f) {
+        // 5. Apply optical vignette only when enabled (disabled in iPhone mode for sharp edge-to-edge frames)
+        if (enableVignette && brandMode != BrandMode.IPHONE && filter.vignetteStrength > 0.01f) {
             val vigCanvas = Canvas(finalBitmap)
             val cx = finalBitmap.width / 2f
             val cy = finalBitmap.height / 2f

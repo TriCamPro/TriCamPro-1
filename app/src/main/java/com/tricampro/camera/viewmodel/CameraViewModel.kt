@@ -14,6 +14,8 @@ import android.location.LocationManager
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
@@ -30,6 +32,7 @@ import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -52,9 +55,11 @@ import com.tricampro.camera.model.CameraUiState
 import com.tricampro.camera.model.CaptureMode
 import com.tricampro.camera.model.FastShutterOption
 import com.tricampro.camera.model.FlashState
+import com.tricampro.camera.model.GalleryMediaItem
 import com.tricampro.camera.model.GridMode
 import com.tricampro.camera.model.LensOption
 import com.tricampro.camera.model.OppoShutterOption
+import com.tricampro.camera.model.SaveFolderPreset
 import com.tricampro.camera.processing.PhotoPostProcessor
 import com.tricampro.camera.processing.WatermarkMetadata
 import com.tricampro.camera.processing.WatermarkRenderer
@@ -122,7 +127,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     // Dedicated fast executor solely for CameraX OnImageCapturedCallback byte extraction
     private val captureExecutor = Executors.newSingleThreadExecutor()
 
-    // Dedicated background IO queue for LUT rendering, watermark compositing, EXIF GPS tagging & MediaStore saving
+    // Dedicated background IO queue for LUT rendering, watermark compositing, EXIF GPS tagging & storage saving
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val saveQueue = Channel<PendingPhotoJob>(capacity = Channel.UNLIMITED)
     private val pendingSavesCounter = AtomicInteger(0)
@@ -140,10 +145,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
+    private var activeVideoPfd: ParcelFileDescriptor? = null
     private var recordingTimerJob: Job? = null
     private var statusClearJob: Job? = null
     private var lastSurfaceProvider: Preview.SurfaceProvider? = null
     private var lastLifecycleOwner: LifecycleOwner? = null
+    private var initializedGallery = false
 
     init {
         // Sequential background consumer keeps memory usage safe on Galaxy A30 (3GB RAM) during rapid bursts
@@ -155,15 +162,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { prefs ->
+                val prev = _uiState.value
+                val folderChanged = !initializedGallery ||
+                    prev.saveFolderPath != prefs.saveFolderPath ||
+                    prev.customTreeUri != prefs.customTreeUri
+                initializedGallery = true
+
                 _uiState.update {
                     it.copy(
                         watermarkEnabled = prefs.watermarkEnabled,
                         brandMode = prefs.brandMode,
                         gridMode = prefs.gridMode,
-                        shutterSoundEnabled = prefs.shutterSoundEnabled
+                        shutterSoundEnabled = prefs.shutterSoundEnabled,
+                        saveFolderPath = prefs.saveFolderPath,
+                        customTreeUri = prefs.customTreeUri,
+                        customFolderLabel = prefs.customFolderLabel
                     )
                 }
                 syncGlUniforms()
+                if (folderChanged) {
+                    refreshGallery()
+                }
             }
         }
 
@@ -175,10 +194,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         horizonSensor.start()
-
-        ioScope.launch {
-            loadLatestCapturedMedia()
-        }
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -198,7 +213,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isFrontCamera = state.isFrontCamera
             )
 
-            // If user requested 0.5x but device HAL exposes no physical ultrawide, stay cleanly on 1.0x main lens
+            // If user requested 0.5x but device exposes no secondary rear camera at all, stay cleanly on 1.0x
             if (!state.isFrontCamera && state.activeLens == LensOption.ULTRAWIDE && !resolved.usingPhysicalUltrawide) {
                 _uiState.update {
                     it.copy(
@@ -269,7 +284,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 useCaseGroupBuilder.addUseCase(imgCapture)
             }
 
-            // Attach Preview-only OpenGL ES 2.0 processor (zero fake warp; LUTs, vignette & DOF only)
+            // Attach Preview-only OpenGL ES 2.0 processor (zero fake warp; LUTs, Portrait-only bokeh, non-iPhone vignette)
             val glEffect = glProcessor.createCameraEffect()
             val groupWithEffect = UseCaseGroup.Builder().apply {
                 addUseCase(preview)
@@ -294,7 +309,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 activeLens = LensOption.MAIN,
                                 currentZoom = 1.0f,
-                                statusBanner = "Ultrawide lens unavailable"
+                                statusBanner = "Ultrawide ID ${resolved.cameraId} blocked by HAL"
                             )
                         }
                         provider.unbindAll()
@@ -342,16 +357,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun syncGlUniforms() {
         val s = _uiState.value
         val filter = s.activeFilter
-        val blur = if (s.brandMode == BrandMode.IPHONE && s.captureMode != CaptureMode.VIDEO) {
+        // Sharp edge-to-edge frame by default: apply bokeh ONLY when Portrait Mode is explicitly selected
+        val blur = if (s.brandMode == BrandMode.IPHONE && s.captureMode == CaptureMode.PORTRAIT) {
             ((4.0f - s.iphoneApertureFStop) / (4.0f - 1.48f)).coerceIn(0f, 1f)
         } else 0f
+
+        // Never apply dark vignette border in iPhone 18 Pro Max mode
+        val vignette = if (s.brandMode == BrandMode.IPHONE) 0f else filter.vignetteStrength
 
         val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
         val hybridScale = if (s.currentZoom > hwMax) (s.currentZoom / hwMax) else 1.0f
 
         glProcessor.updateRenderParams(
             rowMajor4x5 = filter.colorMatrix,
-            vignette = filter.vignetteStrength,
+            vignette = vignette,
             shadowToe = if (s.brandMode == BrandMode.OPPO && s.captureMode == CaptureMode.NIGHT) {
                 (filter.shadowPreserve + 0.14f).coerceAtMost(0.55f)
             } else filter.shadowPreserve,
@@ -386,7 +405,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectLens(lens: LensOption) {
         if (_uiState.value.isRecording) return
-        // Refuse 0.5x cleanly when no physical ultrawide exists on the device
         if (lens == LensOption.ULTRAWIDE && !_uiState.value.hardwareInfo.hasPhysicalUltrawide) {
             return
         }
@@ -402,7 +420,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val switchingPhysicalWide = (prevLens == LensOption.ULTRAWIDE) != (lens == LensOption.ULTRAWIDE)
         if (switchingPhysicalWide) {
-            // Unbind and rebind Preview + ImageCapture directly to physical ultrawide or main Camera2 ID
             rebindIfReady()
         } else {
             boundCamera?.let { applyZoomToCamera(it, lens.zoomRatio, lens.zoomRatio) }
@@ -455,6 +472,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun triggerTapToFocus(meteringPoint: MeteringPoint, normalizedX: Float, normalizedY: Float) {
+        val s = _uiState.value
+        val onFixedFocusUltrawide = !s.isFrontCamera &&
+            s.activeLens == LensOption.ULTRAWIDE &&
+            s.hardwareInfo.ultrawideIsFixedFocus
+        val isFixedFocusSensor = onFixedFocusUltrawide || s.hardwareInfo.activeCameraIsFixedFocus
+
+        if (isFixedFocusSensor) {
+            // Skip CameraX AF/AE focus-metering on fixed-focus 5MP ultrawide sensors (Galaxy A30)
+            if (s.captureMode == CaptureMode.PORTRAIT) {
+                _uiState.update {
+                    it.copy(
+                        focusPointNormalized = normalizedX.coerceIn(0.05f, 0.95f) to normalizedY.coerceIn(0.05f, 0.95f)
+                    )
+                }
+                syncGlUniforms()
+            } else {
+                showTransientBanner("Fixed-focus ultrawide lens")
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 focusPointNormalized = normalizedX.coerceIn(0.05f, 0.95f) to normalizedY.coerceIn(0.05f, 0.95f),
@@ -470,7 +508,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
             .setAutoCancelDuration(3, TimeUnit.SECONDS)
             .build()
-        cam.cameraControl.startFocusAndMetering(action)
+        runCatching { cam.cameraControl.startFocusAndMetering(action) }
     }
 
     // iPhone controls
@@ -557,11 +595,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setShutterSoundEnabled(enabled) }
     }
 
+    fun selectPresetSaveFolder(preset: SaveFolderPreset) {
+        _uiState.update {
+            it.copy(
+                saveFolderPath = preset.relativePath,
+                customTreeUri = null,
+                customFolderLabel = null
+            )
+        }
+        viewModelScope.launch { settingsRepo.setPresetSaveFolder(preset.relativePath) }
+        refreshGallery()
+        showTransientBanner("Saving to ${preset.label}")
+    }
+
+    fun selectCustomSaveFolder(treeUriString: String, displayLabel: String) {
+        _uiState.update {
+            it.copy(
+                customTreeUri = treeUriString,
+                customFolderLabel = displayLabel
+            )
+        }
+        viewModelScope.launch { settingsRepo.setCustomSaveFolder(treeUriString, displayLabel) }
+        refreshGallery()
+        showTransientBanner("Saving to $displayLabel")
+    }
+
     /**
      * Zero-latency non-blocking shutter handler.
-     * - Photo mode: triggers instant shutter flash + plays click asynchronously, captures JPEG bytes
-     *   immediately into memory via OnImageCapturedCallback, and offloads LUT filtering, watermarking,
-     *   EXIF GPS tagging, and MediaStore saving to the background IO queue so rapid back-to-back shots never block.
      */
     fun onShutterPressed() {
         val state = _uiState.value
@@ -572,7 +632,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val capture = imageCapture ?: return
 
-        // Instant visual feedback on every single tap
         _uiState.update { it.copy(shutterFlashId = System.nanoTime()) }
         if (state.shutterSoundEnabled) {
             ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
@@ -608,7 +667,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Standard PHOTO mode: fire immediately into memory without waiting for previous saves
         capture.takePicture(
             captureExecutor,
             object : ImageCapture.OnImageCapturedCallback() {
@@ -655,6 +713,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         try {
             val state = job.snapshot
             val hybridScale = if (state.currentZoom > job.hwMaxZoom) state.currentZoom / job.hwMaxZoom else 1.0f
+            val enablePortraitBokeh = state.brandMode == BrandMode.IPHONE && state.captureMode == CaptureMode.PORTRAIT
 
             val processedBitmap = withContext(Dispatchers.Default) {
                 val baseBitmap = when (job) {
@@ -675,7 +734,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     brandMode = state.brandMode,
                     iphoneApertureFStop = state.iphoneApertureFStop,
                     focusPointNormalized = state.focusPointNormalized,
-                    hybridZoomScale = hybridScale
+                    hybridZoomScale = hybridScale,
+                    enablePortraitBokeh = enablePortraitBokeh,
+                    enableVignette = state.brandMode != BrandMode.IPHONE
                 ).also { if (it !== baseBitmap) baseBitmap.recycle() }
             }
 
@@ -690,7 +751,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 processedBitmap
             }
 
-            val savedUri = saveBitmapToMediaStore(
+            val (savedUri, usedFolderLabel) = saveBitmapToStorage(
                 bitmap = finalBitmap,
                 state = state,
                 capturedAtMs = job.capturedAtMs,
@@ -705,9 +766,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     lastCapturedIsVideo = false
                 )
             }
+            loadAllCapturedMedia()
+
             if (pendingSavesCounter.get() <= 1) {
                 showTransientBanner(
-                    if (state.watermarkEnabled) "Saved to DCIM/TriCamPro" else "Saved clean photo"
+                    if (state.watermarkEnabled) "Saved to $usedFolderLabel" else "Saved clean photo"
                 )
             }
         } catch (e: Throwable) {
@@ -821,28 +884,63 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val vc = videoCapture ?: return
+        val state = _uiState.value
         val name = "TriCam_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4"
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TriCamPro")
-        }
-
-        val outputOptions = MediaStoreOutputOptions.Builder(
-            appContext.contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        )
-            .setContentValues(contentValues)
-            .build()
-
         val hasAudio = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        val pending = vc.output.prepareRecording(appContext, outputOptions).apply {
+        var safDescriptor: ParcelFileDescriptor? = null
+        val customTree = state.customTreeUri
+        val pending = if (customTree != null) {
+            val safPfd = runCatching {
+                val treeUri = Uri.parse(customTree)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+                val docUri = DocumentsContract.createDocument(
+                    appContext.contentResolver,
+                    parentDocUri,
+                    "video/mp4",
+                    name
+                ) ?: error("Unable to create video document")
+                appContext.contentResolver.openFileDescriptor(docUri, "rw")
+            }.getOrNull()
+
+            if (safPfd != null) {
+                safDescriptor = safPfd
+                val fdOptions = FileDescriptorOutputOptions.Builder(safPfd).build()
+                vc.output.prepareRecording(appContext, fdOptions)
+            } else {
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, state.saveFolderPath)
+                }
+                val msOptions = MediaStoreOutputOptions.Builder(
+                    appContext.contentResolver,
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                ).setContentValues(contentValues).build()
+                vc.output.prepareRecording(appContext, msOptions)
+            }
+        } else {
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, state.saveFolderPath)
+            }
+            val msOptions = MediaStoreOutputOptions.Builder(
+                appContext.contentResolver,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(contentValues).build()
+            vc.output.prepareRecording(appContext, msOptions)
+        }.apply {
             if (hasAudio) withAudioEnabled()
         }
+
+        activeVideoPfd = safDescriptor
 
         activeRecording = pending.start(ContextCompat.getMainExecutor(appContext)) { event ->
             when (event) {
@@ -859,6 +957,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 is VideoRecordEvent.Finalize -> {
                     recordingTimerJob?.cancel()
                     activeRecording = null
+                    runCatching { activeVideoPfd?.close() }
+                    activeVideoPfd = null
+
                     val uri = if (!event.hasError()) event.outputResults.outputUri else null
                     _uiState.update {
                         it.copy(
@@ -868,8 +969,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             lastCapturedIsVideo = uri != null || it.lastCapturedIsVideo
                         )
                     }
+                    refreshGallery()
                     showTransientBanner(
-                        if (uri != null) "Video saved to DCIM/TriCamPro" else "Video recording error"
+                        if (!event.hasError()) "Video saved to ${state.activeSaveFolderDisplay}" else "Video recording error"
                     )
                 }
             }
@@ -904,13 +1006,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    private fun saveBitmapToMediaStore(
+    /**
+     * Writes EXIF-tagged JPEG either to the user's chosen SAF folder (internal storage / SD card)
+     * or to the active MediaStore public folder preset (DCIM/TriCamPro, DCIM/Camera, Pictures/TriCamPro).
+     */
+    private fun saveBitmapToStorage(
         bitmap: Bitmap,
         state: CameraUiState,
         capturedAtMs: Long,
         sequence: Long,
         location: Location?
-    ): Uri {
+    ): Pair<Uri, String> {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(capturedAtMs))
         val prefix = when (state.brandMode) {
             BrandMode.IPHONE -> "iP18"
@@ -924,11 +1030,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
         }
 
-        // Embed EXIF camera model, orientation & optional GPS geotag off the main thread
+        // Embed EXIF camera model, orientation, date & optional GPS geotag off the main thread
         runCatching {
             val exif = ExifInterface(tempFile.absolutePath)
             exif.setAttribute(ExifInterface.TAG_MAKE, "TriCamPro")
             exif.setAttribute(ExifInterface.TAG_MODEL, state.brandMode.displayTitle)
+            exif.setAttribute(
+                ExifInterface.TAG_DATETIME,
+                SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(capturedAtMs))
+            )
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
             if (location != null) {
                 exif.setGpsInfo(location)
@@ -936,16 +1046,39 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             exif.saveAttributes()
         }
 
+        val resolver = appContext.contentResolver
+        val customTree = state.customTreeUri
+        if (customTree != null) {
+            val safUri = runCatching {
+                val treeUri = Uri.parse(customTree)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+                val docUri = DocumentsContract.createDocument(resolver, parentDocUri, "image/jpeg", fileName)
+                    ?: error("SAF createDocument returned null")
+                resolver.openOutputStream(docUri)?.use { out ->
+                    tempFile.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Unable to open SAF output stream")
+                docUri
+            }.getOrNull()
+
+            if (safUri != null) {
+                tempFile.delete()
+                return safUri to state.activeSaveFolderDisplay
+            }
+        }
+
+        // Preset MediaStore path (also acts as clean fallback if SAF permission was revoked)
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TriCamPro")
+            put(MediaStore.Images.Media.RELATIVE_PATH, state.saveFolderPath)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
 
-        val resolver = appContext.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("MediaStore insert failed")
 
@@ -958,23 +1091,59 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
         }
-        return uri
+        return uri to state.saveFolderPath
     }
 
-    private fun loadLatestCapturedMedia() {
+    fun refreshGallery() {
+        ioScope.launch {
+            loadAllCapturedMedia()
+        }
+    }
+
+    private fun loadAllCapturedMedia() {
+        val state = _uiState.value
+        _uiState.update { it.copy(isLoadingGallery = true) }
+
+        val customTree = state.customTreeUri
+        val items = if (customTree != null) {
+            querySafFolderMedia(customTree, state.activeSaveFolderDisplay)
+        } else {
+            queryMediaStoreFolderMedia(state.saveFolderPath)
+        }
+
+        val latest = items.firstOrNull()
+        _uiState.update {
+            it.copy(
+                galleryItems = items,
+                lastCapturedUri = latest?.uri,
+                lastCapturedIsVideo = latest?.isVideo ?: false,
+                isLoadingGallery = false
+            )
+        }
+    }
+
+    private fun queryMediaStoreFolderMedia(relativeFolder: String): List<GalleryMediaItem> {
+        val result = mutableListOf<GalleryMediaItem>()
+        val cleanFolder = relativeFolder.trim('/')
         val projection = arrayOf(
             MediaStore.Files.FileColumns._ID,
             MediaStore.Files.FileColumns.MEDIA_TYPE,
-            MediaStore.Files.FileColumns.DATE_ADDED
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.DATE_ADDED,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,
+            MediaStore.MediaColumns.MIME_TYPE
         )
         val selection =
             "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?) AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
         val args = arrayOf(
             MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-            "%TriCamPro%"
+            "$cleanFolder%"
         )
-        val sortOrder = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC"
+        val sortOrder = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC, ${MediaStore.Files.FileColumns._ID} DESC"
 
         runCatching {
             appContext.contentResolver.query(
@@ -984,9 +1153,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 args,
                 sortOrder
             )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val id = cursor.getLong(0)
-                    val type = cursor.getInt(1)
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+                val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val widthCol = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+                val heightCol = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+                val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val type = cursor.getInt(typeCol)
                     val isVideo = type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
                     val baseUri = if (isVideo) {
                         MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -994,14 +1173,116 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                     }
                     val uri = ContentUris.withAppendedId(baseUri, id)
-                    _uiState.update { it.copy(lastCapturedUri = uri, lastCapturedIsVideo = isVideo) }
+                    val displayName = cursor.getString(nameCol) ?: if (isVideo) "video.mp4" else "photo.jpg"
+                    val dateSec = cursor.getLong(dateCol)
+                    val relPath = if (pathCol >= 0) cursor.getString(pathCol).orEmpty().trimEnd('/') else cleanFolder
+                    val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                    val width = if (widthCol >= 0) cursor.getInt(widthCol) else 0
+                    val height = if (heightCol >= 0) cursor.getInt(heightCol) else 0
+                    val mime = if (mimeCol >= 0) {
+                        cursor.getString(mimeCol) ?: if (isVideo) "video/mp4" else "image/jpeg"
+                    } else {
+                        if (isVideo) "video/mp4" else "image/jpeg"
+                    }
+
+                    result += GalleryMediaItem(
+                        uri = uri,
+                        displayName = displayName,
+                        isVideo = isVideo,
+                        dateAddedSec = dateSec,
+                        relativePath = relPath,
+                        sizeBytes = size,
+                        width = width,
+                        height = height,
+                        mimeType = mime,
+                        isSafDocument = false
+                    )
                 }
+            }
+        }
+        return result
+    }
+
+    private fun querySafFolderMedia(treeUriString: String, folderLabel: String): List<GalleryMediaItem> {
+        val result = mutableListOf<GalleryMediaItem>()
+        runCatching {
+            val treeUri = Uri.parse(treeUriString)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val modCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val sizeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+
+                while (cursor.moveToNext()) {
+                    val mime = cursor.getString(mimeCol).orEmpty()
+                    val isImage = mime.startsWith("image/")
+                    val isVideo = mime.startsWith("video/")
+                    if (!isImage && !isVideo) continue
+
+                    val docId = cursor.getString(idCol)
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val name = cursor.getString(nameCol) ?: if (isVideo) "video.mp4" else "photo.jpg"
+                    val lastModMs = cursor.getLong(modCol)
+                    val size = cursor.getLong(sizeCol)
+
+                    result += GalleryMediaItem(
+                        uri = docUri,
+                        displayName = name,
+                        isVideo = isVideo,
+                        dateAddedSec = lastModMs / 1000L,
+                        relativePath = folderLabel,
+                        sizeBytes = size,
+                        mimeType = mime,
+                        isSafDocument = true
+                    )
+                }
+            }
+        }
+        return result.sortedByDescending { it.dateAddedSec }
+    }
+
+    fun deleteMediaItem(item: GalleryMediaItem) {
+        ioScope.launch {
+            val deleted = runCatching {
+                if (item.isSafDocument) {
+                    DocumentsContract.deleteDocument(appContext.contentResolver, item.uri)
+                } else {
+                    appContext.contentResolver.delete(item.uri, null, null) > 0
+                }
+            }.getOrDefault(false)
+
+            if (deleted) {
+                _uiState.update { current ->
+                    val updated = current.galleryItems.filterNot { it.uri == item.uri }
+                    val latest = updated.firstOrNull()
+                    current.copy(
+                        galleryItems = updated,
+                        lastCapturedUri = latest?.uri,
+                        lastCapturedIsVideo = latest?.isVideo ?: false
+                    )
+                }
+                showTransientBanner("Deleted ${item.displayName}")
+            } else {
+                showTransientBanner("Could not delete item")
             }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        runCatching { activeVideoPfd?.close() }
         horizonSensor.stop()
         glProcessor.release()
         shutterSound?.release()

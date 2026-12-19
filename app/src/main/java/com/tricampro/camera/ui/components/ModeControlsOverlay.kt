@@ -124,7 +124,7 @@ private fun IphoneControlDeck(
                 onClick = onToggleVideoStab
             )
         }
-    } else {
+    } else if (state.captureMode == CaptureMode.PORTRAIT) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -154,10 +154,10 @@ private fun IphoneControlDeck(
                 )
             )
             Text(
-                text = "DOF",
+                text = "BOKEH",
                 color = TriCamColors.TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
             )
         }
     }

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.tricampro.camera.model.BrandMode
 import com.tricampro.camera.model.GridMode
+import com.tricampro.camera.model.SaveFolderPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -18,7 +19,10 @@ data class PersistedSettings(
     val watermarkEnabled: Boolean = true,
     val brandMode: BrandMode = BrandMode.IPHONE,
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
-    val shutterSoundEnabled: Boolean = true
+    val shutterSoundEnabled: Boolean = true,
+    val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
+    val customTreeUri: String? = null,
+    val customFolderLabel: String? = null
 )
 
 class SettingsRepository(private val context: Context) {
@@ -28,6 +32,9 @@ class SettingsRepository(private val context: Context) {
         val BRAND_MODE = stringPreferencesKey("active_brand_mode")
         val GRID_MODE = stringPreferencesKey("grid_mode")
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound_enabled")
+        val SAVE_FOLDER_PATH = stringPreferencesKey("save_folder_path")
+        val CUSTOM_TREE_URI = stringPreferencesKey("custom_save_tree_uri")
+        val CUSTOM_FOLDER_LABEL = stringPreferencesKey("custom_save_folder_label")
     }
 
     val settingsFlow: Flow<PersistedSettings> = context.dataStore.data.map { prefs ->
@@ -43,7 +50,10 @@ class SettingsRepository(private val context: Context) {
             watermarkEnabled = prefs[Keys.WATERMARK_ENABLED] ?: true,
             brandMode = brand,
             gridMode = grid,
-            shutterSoundEnabled = prefs[Keys.SHUTTER_SOUND] ?: true
+            shutterSoundEnabled = prefs[Keys.SHUTTER_SOUND] ?: true,
+            saveFolderPath = prefs[Keys.SAVE_FOLDER_PATH] ?: SaveFolderPreset.DCIM_TRICAM.relativePath,
+            customTreeUri = prefs[Keys.CUSTOM_TREE_URI],
+            customFolderLabel = prefs[Keys.CUSTOM_FOLDER_LABEL]
         )
     }
 
@@ -61,5 +71,20 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShutterSoundEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SHUTTER_SOUND] = enabled }
+    }
+
+    suspend fun setPresetSaveFolder(relativePath: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SAVE_FOLDER_PATH] = relativePath
+            prefs.remove(Keys.CUSTOM_TREE_URI)
+            prefs.remove(Keys.CUSTOM_FOLDER_LABEL)
+        }
+    }
+
+    suspend fun setCustomSaveFolder(treeUriString: String, displayLabel: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_TREE_URI] = treeUriString
+            prefs[Keys.CUSTOM_FOLDER_LABEL] = displayLabel
+        }
     }
 }
