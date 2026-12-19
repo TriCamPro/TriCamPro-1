@@ -135,9 +135,11 @@ fun ViewfinderOverlays(
             )
         }
 
-        // 5. Night Mode / Status Toast Pill
+        // 5. Night Mode / Background Save Queue Status Pill
         AnimatedVisibility(
-            visible = state.statusBanner != null || (state.captureMode == CaptureMode.NIGHT && state.isCapturing),
+            visible = state.statusBanner != null ||
+                (state.captureMode == CaptureMode.NIGHT && state.isNightCapturing) ||
+                state.pendingSavesCount > 0,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -145,8 +147,12 @@ fun ViewfinderOverlays(
                 .padding(top = 12.dp)
         ) {
             val label = when {
-                state.captureMode == CaptureMode.NIGHT && state.isCapturing ->
+                state.captureMode == CaptureMode.NIGHT && state.isNightCapturing ->
                     "Night Fusion ${(state.nightFusionProgress * 100).roundToInt()}%"
+                state.pendingSavesCount > 1 ->
+                    "Saving ${state.pendingSavesCount} photos..."
+                state.pendingSavesCount == 1 && state.statusBanner == null ->
+                    "Saving photo..."
                 else -> state.statusBanner.orEmpty()
             }
             Text(

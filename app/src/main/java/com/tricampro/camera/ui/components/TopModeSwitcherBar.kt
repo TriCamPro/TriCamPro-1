@@ -9,11 +9,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,8 +37,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.tricampro.camera.model.BrandMode
 import com.tricampro.camera.model.FlashState
 import com.tricampro.camera.ui.theme.TriCamColors
@@ -48,13 +55,17 @@ fun TopModeSwitcherBar(
     watermarkEnabled: Boolean,
     onSelectMode: (BrandMode) -> Unit,
     onCycleFlash: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .statusBarsPadding()
+            .zIndex(10f)
+            // Solid dark fill extends behind status bar & display cutout for clean edge-to-edge visuals
+            .background(Color(0xF507080B))
+            // Keep all interactive controls strictly below the status bar and waterdrop notch (Galaxy A30)
+            .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -66,7 +77,7 @@ fun TopModeSwitcherBar(
         ) {
             IconButton(
                 onClick = onCycleFlash,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(44.dp)
             ) {
                 Icon(
                     imageVector = when (flashState) {
@@ -105,24 +116,33 @@ fun TopModeSwitcherBar(
                     )
                 }
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp)
+                ) {
                     Text(
                         text = activeMode.displayTitle,
                         color = TriCamColors.TextPrimary,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = if (watermarkEnabled) "${activeMode.subtitle} · Stamp ON" else activeMode.subtitle,
                         color = TriCamColors.TextMuted,
-                        fontSize = 10.sp
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(44.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
@@ -132,13 +152,13 @@ fun TopModeSwitcherBar(
             }
         }
 
-        // Row 2: Prominent 3-Way Flagship Mode Switcher Bar
+        // Row 2: Prominent 3-Way Flagship Mode Switcher Bar (Always visible & clickable above viewfinder)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xFF14171F))
-                .border(1.dp, Color(0xFF262B38), RoundedCornerShape(14.dp))
+                .border(1.dp, Color(0xFF2D3342), RoundedCornerShape(14.dp))
                 .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -150,25 +170,31 @@ fun TopModeSwitcherBar(
                     label = "modeBg"
                 )
                 val textColor by animateColorAsState(
-                    targetValue = if (selected) Color.Black else TriCamColors.TextMuted,
+                    targetValue = if (selected) Color.Black else TriCamColors.TextPrimary.copy(alpha = 0.78f),
                     label = "modeText"
                 )
 
                 Box(
                     modifier = Modifier
                         .weight(1f)
+                        .heightIn(min = 38.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(bgColor)
                         .clickable { onSelectMode(mode) }
-                        .padding(vertical = 8.dp),
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = mode.shortLabel,
+                        text = when (mode) {
+                            BrandMode.IPHONE -> "iPhone 18 Pro"
+                            BrandMode.GALAXY -> "S26 Ultra"
+                            BrandMode.OPPO -> "Find X10 Pro"
+                        },
                         color = textColor,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

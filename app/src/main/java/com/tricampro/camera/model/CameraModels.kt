@@ -99,7 +99,10 @@ data class HardwareCapabilitiesInfo(
     val hardwareLevelLabel: String = "LIMITED (Exynos 7904)",
     val hasPhysicalUltrawide: Boolean = false,
     val ultrawideCameraId: String? = null,
+    val ultrawideFocalMm: Float? = null,
     val mainCameraId: String = "0",
+    val mainFocalMm: Float? = null,
+    val detectedRearCameraIds: List<String> = emptyList(),
     val supportsManualSensor: Boolean = false,
     val exposureTimeRangeNs: LongRange = 100_000L..1_000_000_000L,
     val isoRange: IntRange = 100..3200,
@@ -119,8 +122,10 @@ data class CameraUiState(
     val flashState: FlashState = FlashState.OFF,
     val isRecording: Boolean = false,
     val recordingElapsedSec: Int = 0,
-    val isCapturing: Boolean = false,
+    val isNightCapturing: Boolean = false,
     val nightFusionProgress: Float = 0f,
+    val pendingSavesCount: Int = 0,
+    val shutterFlashId: Long = 0L,
     val statusBanner: String? = null,
 
     // Persisted settings

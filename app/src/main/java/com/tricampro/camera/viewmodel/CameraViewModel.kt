@@ -5,9 +5,12 @@ import android.annotation.SuppressLint
 import android.app.Application
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.hardware.camera2.CaptureRequest
+import android.location.Location
+import android.location.LocationManager
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
@@ -55,8 +58,12 @@ import com.tricampro.camera.model.OppoShutterOption
 import com.tricampro.camera.processing.PhotoPostProcessor
 import com.tricampro.camera.processing.WatermarkMetadata
 import com.tricampro.camera.processing.WatermarkRenderer
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -73,8 +80,36 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+private sealed class PendingPhotoJob(
+    val snapshot: CameraUiState,
+    val hwMaxZoom: Float,
+    val capturedAtMs: Long,
+    val sequence: Long,
+    val location: Location?
+) {
+    class Single(
+        val jpegBytes: ByteArray,
+        snapshot: CameraUiState,
+        hwMaxZoom: Float,
+        capturedAtMs: Long,
+        sequence: Long,
+        location: Location?
+    ) : PendingPhotoJob(snapshot, hwMaxZoom, capturedAtMs, sequence, location)
+
+    class NightFusion(
+        val bracketFrames: List<ByteArray>,
+        snapshot: CameraUiState,
+        hwMaxZoom: Float,
+        capturedAtMs: Long,
+        sequence: Long,
+        location: Location?
+    ) : PendingPhotoJob(snapshot, hwMaxZoom, capturedAtMs, sequence, location)
+}
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -83,7 +118,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val lensManager = LensManager(appContext)
     private val horizonSensor = HorizonSensorManager(appContext)
     private val glProcessor = GlCameraEffectProcessor()
+
+    // Dedicated fast executor solely for CameraX OnImageCapturedCallback byte extraction
     private val captureExecutor = Executors.newSingleThreadExecutor()
+
+    // Dedicated background IO queue for LUT rendering, watermark compositing, EXIF GPS tagging & MediaStore saving
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val saveQueue = Channel<PendingPhotoJob>(capacity = Channel.UNLIMITED)
+    private val pendingSavesCounter = AtomicInteger(0)
+    private val captureSequence = AtomicLong(0L)
+
     private var shutterSound: MediaActionSound? = runCatching {
         MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
     }.getOrNull()
@@ -97,13 +141,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var recordingTimerJob: Job? = null
+    private var statusClearJob: Job? = null
     private var lastSurfaceProvider: Preview.SurfaceProvider? = null
     private var lastLifecycleOwner: LifecycleOwner? = null
 
-    private var wideWarpFallbackAmount = 0f
-    private var usingPhysicalUltrawide = false
-
     init {
+        // Sequential background consumer keeps memory usage safe on Galaxy A30 (3GB RAM) during rapid bursts
+        ioScope.launch {
+            for (job in saveQueue) {
+                processAndSavePhotoJob(job)
+            }
+        }
+
         viewModelScope.launch {
             settingsRepo.settingsFlow.collect { prefs ->
                 _uiState.update {
@@ -127,7 +176,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         horizonSensor.start()
 
-        viewModelScope.launch(Dispatchers.IO) {
+        ioScope.launch {
             loadLatestCapturedMedia()
         }
     }
@@ -148,8 +197,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 targetLens = state.activeLens,
                 isFrontCamera = state.isFrontCamera
             )
-            wideWarpFallbackAmount = resolved.wideWarpFallback
-            usingPhysicalUltrawide = resolved.usingPhysicalUltrawide
+
+            // If user requested 0.5x but device HAL exposes no physical ultrawide, stay cleanly on 1.0x main lens
+            if (!state.isFrontCamera && state.activeLens == LensOption.ULTRAWIDE && !resolved.usingPhysicalUltrawide) {
+                _uiState.update {
+                    it.copy(
+                        activeLens = LensOption.MAIN,
+                        currentZoom = 1.0f
+                    )
+                }
+            }
 
             val resolutionSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
@@ -203,6 +260,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 val imgCapture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setJpegQuality(92)
                     .setResolutionSelector(resolutionSelector)
                     .setFlashMode(mapFlashMode(state.flashState))
                     .build()
@@ -211,7 +269,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 useCaseGroupBuilder.addUseCase(imgCapture)
             }
 
-            // Attach Preview-only OpenGL ES 2.0 processor (avoids StreamSharing bug with VideoCapture)
+            // Attach Preview-only OpenGL ES 2.0 processor (zero fake warp; LUTs, vignette & DOF only)
             val glEffect = glProcessor.createCameraEffect()
             val groupWithEffect = UseCaseGroup.Builder().apply {
                 addUseCase(preview)
@@ -224,16 +282,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 provider.unbindAll()
                 provider.bindToLifecycle(lifecycleOwner, resolved.selector, groupWithEffect)
             } catch (_: Throwable) {
-                // Fallback without GL effect if OEM HAL rejects surface processor
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, resolved.selector, useCaseGroupBuilder.build())
+                // Retry without GL effect first (OEM HAL compatibility)
+                try {
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, resolved.selector, useCaseGroupBuilder.build())
+                } catch (_: Throwable) {
+                    // If secondary ultrawide Camera2 ID failed to bind, revert cleanly to main 1.0x lens
+                    if (state.activeLens == LensOption.ULTRAWIDE && !state.isFrontCamera) {
+                        val fallbackResolved = lensManager.resolveLens(provider, LensOption.MAIN, false)
+                        _uiState.update {
+                            it.copy(
+                                activeLens = LensOption.MAIN,
+                                currentZoom = 1.0f,
+                                statusBanner = "Ultrawide lens unavailable"
+                            )
+                        }
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, fallbackResolved.selector, useCaseGroupBuilder.build())
+                    } else {
+                        return@launch
+                    }
+                }
             }
 
             boundCamera = camera
             val hwCaps = lensManager.inspectCapabilities(provider, camera.cameraInfo)
             _uiState.update { it.copy(hardwareInfo = hwCaps) }
 
-            applyZoomToCamera(camera, resolved.initialZoomRatio, state.currentZoom)
+            applyZoomToCamera(camera, resolved.initialZoomRatio, _uiState.value.currentZoom)
             Camera2ProControls.applyState(camera, _uiState.value)
             syncGlUniforms()
         }
@@ -281,7 +357,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } else filter.shadowPreserve,
             dofBlur = blur,
             focusNormalized = s.focusPointNormalized ?: (0.5f to 0.5f),
-            wideWarpAmount = wideWarpFallbackAmount,
             digitalZoomCrop = hybridScale
         )
     }
@@ -311,6 +386,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectLens(lens: LensOption) {
         if (_uiState.value.isRecording) return
+        // Refuse 0.5x cleanly when no physical ultrawide exists on the device
+        if (lens == LensOption.ULTRAWIDE && !_uiState.value.hardwareInfo.hasPhysicalUltrawide) {
+            return
+        }
+
         val prevLens = _uiState.value.activeLens
         _uiState.update {
             it.copy(
@@ -322,6 +402,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val switchingPhysicalWide = (prevLens == LensOption.ULTRAWIDE) != (lens == LensOption.ULTRAWIDE)
         if (switchingPhysicalWide) {
+            // Unbind and rebind Preview + ImageCapture directly to physical ultrawide or main Camera2 ID
             rebindIfReady()
         } else {
             boundCamera?.let { applyZoomToCamera(it, lens.zoomRatio, lens.zoomRatio) }
@@ -330,9 +411,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setPinchZoom(newZoom: Float) {
-        val clamped = newZoom.coerceIn(0.5f, 8.0f)
+        val minAllowed = if (_uiState.value.hardwareInfo.hasPhysicalUltrawide) 0.5f else 1.0f
+        val clamped = newZoom.coerceIn(minAllowed, 8.0f)
         val matchedLens = when {
-            clamped < 0.75f -> LensOption.ULTRAWIDE
+            clamped < 0.75f && _uiState.value.hardwareInfo.hasPhysicalUltrawide -> LensOption.ULTRAWIDE
             clamped < 1.5f -> LensOption.MAIN
             clamped < 3.5f -> LensOption.TELE_2X
             clamped < 6.5f -> LensOption.TELE_5X
@@ -475,79 +557,179 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setShutterSoundEnabled(enabled) }
     }
 
-    // Capture Photo / Night Mode / Video
+    /**
+     * Zero-latency non-blocking shutter handler.
+     * - Photo mode: triggers instant shutter flash + plays click asynchronously, captures JPEG bytes
+     *   immediately into memory via OnImageCapturedCallback, and offloads LUT filtering, watermarking,
+     *   EXIF GPS tagging, and MediaStore saving to the background IO queue so rapid back-to-back shots never block.
+     */
     fun onShutterPressed() {
         val state = _uiState.value
         if (state.captureMode == CaptureMode.VIDEO) {
             toggleVideoRecording()
             return
         }
-        if (state.isCapturing) return
 
         val capture = imageCapture ?: return
-        _uiState.update { it.copy(isCapturing = true, nightFusionProgress = 0f, statusBanner = null) }
 
+        // Instant visual feedback on every single tap
+        _uiState.update { it.copy(shutterFlashId = System.nanoTime()) }
         if (state.shutterSoundEnabled) {
-            runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) }
+            ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
         }
 
-        viewModelScope.launch {
-            try {
-                val processedBitmap = if (state.captureMode == CaptureMode.NIGHT) {
-                    captureNightFusionBitmap(capture, state)
-                } else {
-                    val jpeg = captureJpegBytes(capture)
-                    withContext(Dispatchers.Default) {
-                        val oriented = PhotoPostProcessor.decodeAndOrient(jpeg, state.isFrontCamera)
-                        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
-                        val hybridScale = if (state.currentZoom > hwMax) state.currentZoom / hwMax else 1.0f
-                        PhotoPostProcessor.processBitmap(
-                            source = oriented,
-                            filter = state.activeFilter,
-                            brandMode = state.brandMode,
-                            iphoneApertureFStop = state.iphoneApertureFStop,
-                            focusPointNormalized = state.focusPointNormalized,
-                            hybridZoomScale = hybridScale
-                        ).also { if (it !== oriented) oriented.recycle() }
+        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
+        val capturedAtMs = System.currentTimeMillis()
+        val seq = captureSequence.incrementAndGet()
+
+        if (state.captureMode == CaptureMode.NIGHT) {
+            if (state.isNightCapturing) return
+            _uiState.update { it.copy(isNightCapturing = true, nightFusionProgress = 0f, statusBanner = null) }
+            viewModelScope.launch {
+                try {
+                    val frames = captureNightBracketBytes(capture, state)
+                    val location = getLastKnownLocationSafe()
+                    enqueueSaveJob(
+                        PendingPhotoJob.NightFusion(
+                            bracketFrames = frames,
+                            snapshot = state,
+                            hwMaxZoom = hwMax,
+                            capturedAtMs = capturedAtMs,
+                            sequence = seq,
+                            location = location
+                        )
+                    )
+                } catch (e: Throwable) {
+                    showTransientBanner("Night capture failed: ${e.localizedMessage ?: "Busy"}")
+                } finally {
+                    _uiState.update { it.copy(isNightCapturing = false, nightFusionProgress = 0f) }
+                }
+            }
+            return
+        }
+
+        // Standard PHOTO mode: fire immediately into memory without waiting for previous saves
+        capture.takePicture(
+            captureExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val bytes = try {
+                        val buffer = image.planes[0].buffer
+                        ByteArray(buffer.remaining()).also { buffer.get(it) }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        image.close()
+                    }
+                    if (bytes != null) {
+                        val location = getLastKnownLocationSafe()
+                        enqueueSaveJob(
+                            PendingPhotoJob.Single(
+                                jpegBytes = bytes,
+                                snapshot = state,
+                                hwMaxZoom = hwMax,
+                                capturedAtMs = capturedAtMs,
+                                sequence = seq,
+                                location = location
+                            )
+                        )
+                    } else {
+                        showTransientBanner("Capture buffer error")
                     }
                 }
 
-                val finalBitmap = if (state.watermarkEnabled) {
-                    withContext(Dispatchers.Default) {
-                        WatermarkRenderer.applyWatermark(processedBitmap, buildWatermarkMeta(state))
-                            .also { if (it !== processedBitmap) processedBitmap.recycle() }
-                    }
-                } else {
-                    processedBitmap
+                override fun onError(exception: ImageCaptureException) {
+                    showTransientBanner("Capture failed: ${exception.localizedMessage ?: "Busy"}")
                 }
+            }
+        )
+    }
 
-                val savedUri = withContext(Dispatchers.IO) {
-                    saveBitmapToMediaStore(finalBitmap, state)
-                }
-                finalBitmap.recycle()
+    private fun enqueueSaveJob(job: PendingPhotoJob) {
+        val count = pendingSavesCounter.incrementAndGet()
+        _uiState.update { it.copy(pendingSavesCount = count) }
+        saveQueue.trySend(job)
+    }
 
-                _uiState.update {
-                    it.copy(
-                        isCapturing = false,
-                        nightFusionProgress = 0f,
-                        lastCapturedUri = savedUri,
-                        lastCapturedIsVideo = false,
-                        statusBanner = if (state.watermarkEnabled) "Saved to DCIM/TriCamPro" else "Saved clean photo"
+    private suspend fun processAndSavePhotoJob(job: PendingPhotoJob) {
+        try {
+            val state = job.snapshot
+            val hybridScale = if (state.currentZoom > job.hwMaxZoom) state.currentZoom / job.hwMaxZoom else 1.0f
+
+            val processedBitmap = withContext(Dispatchers.Default) {
+                val baseBitmap = when (job) {
+                    is PendingPhotoJob.Single -> PhotoPostProcessor.decodeAndOrient(
+                        jpegBytes = job.jpegBytes,
+                        isFrontCamera = state.isFrontCamera
+                    )
+                    is PendingPhotoJob.NightFusion -> PhotoPostProcessor.fuseNightFrames(
+                        frames = job.bracketFrames,
+                        isFrontCamera = state.isFrontCamera,
+                        preserveDeepShadows = state.brandMode == BrandMode.OPPO
                     )
                 }
-            } catch (e: Throwable) {
-                _uiState.update {
-                    it.copy(
-                        isCapturing = false,
-                        nightFusionProgress = 0f,
-                        statusBanner = "Capture failed: ${e.localizedMessage ?: "Camera busy"}"
-                    )
+
+                PhotoPostProcessor.processBitmap(
+                    source = baseBitmap,
+                    filter = state.activeFilter,
+                    brandMode = state.brandMode,
+                    iphoneApertureFStop = state.iphoneApertureFStop,
+                    focusPointNormalized = state.focusPointNormalized,
+                    hybridZoomScale = hybridScale
+                ).also { if (it !== baseBitmap) baseBitmap.recycle() }
+            }
+
+            val finalBitmap = if (state.watermarkEnabled) {
+                withContext(Dispatchers.Default) {
+                    WatermarkRenderer.applyWatermark(
+                        processedBitmap,
+                        buildWatermarkMeta(state, job.capturedAtMs)
+                    ).also { if (it !== processedBitmap) processedBitmap.recycle() }
                 }
+            } else {
+                processedBitmap
+            }
+
+            val savedUri = saveBitmapToMediaStore(
+                bitmap = finalBitmap,
+                state = state,
+                capturedAtMs = job.capturedAtMs,
+                sequence = job.sequence,
+                location = job.location
+            )
+            finalBitmap.recycle()
+
+            _uiState.update {
+                it.copy(
+                    lastCapturedUri = savedUri,
+                    lastCapturedIsVideo = false
+                )
+            }
+            if (pendingSavesCounter.get() <= 1) {
+                showTransientBanner(
+                    if (state.watermarkEnabled) "Saved to DCIM/TriCamPro" else "Saved clean photo"
+                )
+            }
+        } catch (e: Throwable) {
+            showTransientBanner("Save failed: ${e.localizedMessage ?: "Storage error"}")
+        } finally {
+            val remaining = pendingSavesCounter.decrementAndGet().coerceAtLeast(0)
+            _uiState.update { it.copy(pendingSavesCount = remaining) }
+        }
+    }
+
+    private fun showTransientBanner(message: String) {
+        statusClearJob?.cancel()
+        _uiState.update { it.copy(statusBanner = message) }
+        statusClearJob = viewModelScope.launch {
+            delay(1800)
+            _uiState.update { current ->
+                if (current.statusBanner == message) current.copy(statusBanner = null) else current
             }
         }
     }
 
-    private suspend fun captureNightFusionBitmap(capture: ImageCapture, state: CameraUiState): Bitmap {
+    private suspend fun captureNightBracketBytes(capture: ImageCapture, state: CameraUiState): List<ByteArray> {
         val cam = boundCamera
         val expState = cam?.cameraInfo?.exposureState
         val originalEv = expState?.exposureCompensationIndex ?: 0
@@ -569,7 +751,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(nightFusionProgress = (index + 0.5f) / brackets.size) }
                 if (cam != null && expState?.isExposureCompensationSupported == true) {
                     runCatching { cam.cameraControl.setExposureCompensationIndex(evIdx).await() }
-                    delay(140)
+                    delay(120)
                 }
                 frames += captureJpegBytes(capture)
             }
@@ -578,25 +760,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching { cam.cameraControl.setExposureCompensationIndex(originalEv).await() }
             }
         }
-
-        _uiState.update { it.copy(nightFusionProgress = 0.92f) }
-        return withContext(Dispatchers.Default) {
-            val fused = PhotoPostProcessor.fuseNightFrames(
-                frames = frames,
-                isFrontCamera = state.isFrontCamera,
-                preserveDeepShadows = state.brandMode == BrandMode.OPPO
-            )
-            val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
-            val hybridScale = if (state.currentZoom > hwMax) state.currentZoom / hwMax else 1.0f
-            PhotoPostProcessor.processBitmap(
-                source = fused,
-                filter = state.activeFilter,
-                brandMode = state.brandMode,
-                iphoneApertureFStop = state.iphoneApertureFStop,
-                focusPointNormalized = state.focusPointNormalized,
-                hybridZoomScale = hybridScale
-            ).also { if (it !== fused) fused.recycle() }
-        }
+        return frames
     }
 
     private suspend fun captureJpegBytes(capture: ImageCapture): ByteArray =
@@ -623,6 +787,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
         }
+
+    @SuppressLint("MissingPermission")
+    private fun getLastKnownLocationSafe(): Location? {
+        val hasFine = ContextCompat.checkSelfPermission(
+            appContext, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            appContext, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = buildList {
+            if (hasFine) add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
+        return providers.mapNotNull { provider ->
+            runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
+        }.maxByOrNull { it.time }
+    }
 
     @SuppressLint("MissingPermission")
     private fun toggleVideoRecording() {
@@ -680,16 +865,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             isRecording = false,
                             recordingElapsedSec = 0,
                             lastCapturedUri = uri ?: it.lastCapturedUri,
-                            lastCapturedIsVideo = uri != null || it.lastCapturedIsVideo,
-                            statusBanner = if (uri != null) "Video saved to DCIM/TriCamPro" else "Video recording error"
+                            lastCapturedIsVideo = uri != null || it.lastCapturedIsVideo
                         )
                     }
+                    showTransientBanner(
+                        if (uri != null) "Video saved to DCIM/TriCamPro" else "Video recording error"
+                    )
                 }
             }
         }
     }
 
-    private fun buildWatermarkMeta(state: CameraUiState): WatermarkMetadata {
+    private fun buildWatermarkMeta(state: CameraUiState, timestampMs: Long): WatermarkMetadata {
         val apertureLabel = when (state.brandMode) {
             BrandMode.IPHONE -> String.format(Locale.US, "f/%.2f", state.iphoneApertureFStop)
             BrandMode.GALAXY -> "f/1.7"
@@ -712,30 +899,40 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             focalLengthMm = (state.activeLens.focalLengthMm * (if (state.activeLens == LensOption.ULTRAWIDE) 1f else state.currentZoom / state.activeLens.zoomRatio)).toInt(),
             apertureLabel = apertureLabel,
             shutterLabel = shutterLabel,
-            isoValue = iso
+            isoValue = iso,
+            timestampMs = timestampMs
         )
     }
 
-    private fun saveBitmapToMediaStore(bitmap: Bitmap, state: CameraUiState): Uri {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private fun saveBitmapToMediaStore(
+        bitmap: Bitmap,
+        state: CameraUiState,
+        capturedAtMs: Long,
+        sequence: Long,
+        location: Location?
+    ): Uri {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(capturedAtMs))
         val prefix = when (state.brandMode) {
             BrandMode.IPHONE -> "iP18"
             BrandMode.GALAXY -> "S26U"
             BrandMode.OPPO -> "FX10"
         }
-        val fileName = "${prefix}_$timestamp.jpg"
+        val fileName = "${prefix}_${timestamp}_${sequence}.jpg"
 
         val tempFile = File(appContext.cacheDir, "tmp_$fileName")
         FileOutputStream(tempFile).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
         }
 
-        // Embed clean EXIF model & camera metadata onto JPEG before streaming to MediaStore
+        // Embed EXIF camera model, orientation & optional GPS geotag off the main thread
         runCatching {
             val exif = ExifInterface(tempFile.absolutePath)
             exif.setAttribute(ExifInterface.TAG_MAKE, "TriCamPro")
             exif.setAttribute(ExifInterface.TAG_MODEL, state.brandMode.displayTitle)
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            if (location != null) {
+                exif.setGpsInfo(location)
+            }
             exif.saveAttributes()
         }
 
@@ -808,6 +1005,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         horizonSensor.stop()
         glProcessor.release()
         shutterSound?.release()
+        saveQueue.close()
+        ioScope.cancel()
         captureExecutor.shutdown()
     }
 }

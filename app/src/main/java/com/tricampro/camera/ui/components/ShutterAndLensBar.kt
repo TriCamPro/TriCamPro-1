@@ -3,23 +3,24 @@ package com.tricampro.camera.ui.components
 import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,7 +42,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -73,13 +76,13 @@ fun ShutterAndLensBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.84f))
+            .background(Color(0xF507080B))
             .navigationBarsPadding()
             .padding(top = 10.dp, bottom = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Lens & Zoom Selector Row (0.5x Ultrawide, 1x Main 16MP, 2x, 5x, 8x)
+        // Lens & Zoom Selector Row (0.5x physical ultrawide disabled gracefully if absent on device)
         if (!state.isFrontCamera) {
             Row(
                 modifier = Modifier
@@ -90,7 +93,8 @@ fun ShutterAndLensBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LensOption.entries.forEach { lens ->
-                    val active = state.activeLens == lens
+                    val lensAvailable = lens != LensOption.ULTRAWIDE || state.hardwareInfo.hasPhysicalUltrawide
+                    val active = state.activeLens == lens && lensAvailable
                     val label = if (active && state.currentZoom != lens.zoomRatio && lens != LensOption.ULTRAWIDE) {
                         String.format(Locale.US, "%.1fx", state.currentZoom)
                     } else {
@@ -99,9 +103,10 @@ fun ShutterAndLensBar(
                     Box(
                         modifier = Modifier
                             .size(34.dp)
+                            .alpha(if (lensAvailable) 1f else 0.30f)
                             .clip(CircleShape)
                             .background(if (active) accent else Color.Transparent)
-                            .clickable { onSelectLens(lens) },
+                            .clickable(enabled = lensAvailable) { onSelectLens(lens) },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -141,7 +146,7 @@ fun ShutterAndLensBar(
             }
         }
 
-        // Bottom Row: Thumbnail Preview — Brand-Styled Shutter Button — Front/Back Switch
+        // Bottom Row: Thumbnail Preview — Non-Blocking Brand Shutter Button — Front/Back Switch
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -152,6 +157,7 @@ fun ShutterAndLensBar(
             ThumbnailPreviewButton(
                 uri = state.lastCapturedUri,
                 isVideo = state.lastCapturedIsVideo,
+                pendingSaves = state.pendingSavesCount,
                 onClick = onOpenThumbnail
             )
 
@@ -159,7 +165,7 @@ fun ShutterAndLensBar(
                 brandMode = state.brandMode,
                 captureMode = state.captureMode,
                 isRecording = state.isRecording,
-                isCapturing = state.isCapturing,
+                isNightCapturing = state.isNightCapturing,
                 nightProgress = state.nightFusionProgress,
                 onClick = onShutterClick
             )
@@ -186,7 +192,7 @@ private fun BrandShutterButton(
     brandMode: BrandMode,
     captureMode: CaptureMode,
     isRecording: Boolean,
-    isCapturing: Boolean,
+    isNightCapturing: Boolean,
     nightProgress: Float,
     onClick: () -> Unit
 ) {
@@ -201,24 +207,38 @@ private fun BrandShutterButton(
         else -> Color.White
     }
 
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.88f else 1f,
+        animationSpec = tween(durationMillis = 80),
+        label = "shutterScale"
+    )
+
+    // Shutter is NEVER blocked while saving photos in the background queue (zero-latency burst capture)
     Box(
         modifier = Modifier
             .size(74.dp)
             .clip(CircleShape)
             .border(3.dp, ringColor, CircleShape)
-            .clickable(enabled = !isCapturing, onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
         contentAlignment = Alignment.Center
     ) {
-        if (isCapturing) {
+        if (captureMode == CaptureMode.NIGHT && isNightCapturing) {
             CircularProgressIndicator(
-                progress = { if (nightProgress > 0f) nightProgress else 0.7f },
+                progress = { nightProgress.coerceIn(0.15f, 1f) },
                 color = ringColor,
                 strokeWidth = 3.dp,
-                modifier = Modifier.size(54.dp)
+                modifier = Modifier.size(56.dp)
             )
         } else if (isRecording) {
             Box(
                 modifier = Modifier
+                    .scale(scale)
                     .size(28.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(TriCamColors.RecordRed)
@@ -226,6 +246,7 @@ private fun BrandShutterButton(
         } else {
             Box(
                 modifier = Modifier
+                    .scale(scale)
                     .size(58.dp)
                     .clip(CircleShape)
                     .background(innerColor)
@@ -238,6 +259,7 @@ private fun BrandShutterButton(
 private fun ThumbnailPreviewButton(
     uri: Uri?,
     isVideo: Boolean,
+    pendingSaves: Int,
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -283,6 +305,25 @@ private fun ThumbnailPreviewButton(
                 tint = TriCamColors.TextMuted,
                 modifier = Modifier.size(22.dp)
             )
+        }
+
+        // Subtle non-blocking badge showing queued background saves
+        if (pendingSaves > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(3.dp)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.78f)),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 1.5.dp,
+                    color = Color.White,
+                    modifier = Modifier.size(10.dp)
+                )
+            }
         }
     }
 }

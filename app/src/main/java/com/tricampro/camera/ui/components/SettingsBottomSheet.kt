@@ -183,8 +183,18 @@ fun SettingsBottomSheet(
                     fontFamily = FontFamily.Monospace,
                     color = TriCamColors.TextMuted
                 )
+                val ultraStatus = if (state.hardwareInfo.hasPhysicalUltrawide) {
+                    "Physical ID ${state.hardwareInfo.ultrawideCameraId ?: "?"}"
+                } else {
+                    "Not exposed by HAL"
+                }
+                val rearList = if (state.hardwareInfo.detectedRearCameraIds.isNotEmpty()) {
+                    state.hardwareInfo.detectedRearCameraIds.joinToString(",")
+                } else {
+                    state.hardwareInfo.mainCameraId
+                }
                 Text(
-                    text = "Ultrawide ID: ${if (state.hardwareInfo.hasPhysicalUltrawide) "Physical Lens Active" else "Wide Optical Fallback"} · Video: 1080p 30fps",
+                    text = "Rear IDs: [$rearList] · 0.5x: $ultraStatus · Video: 1080p 30fps",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = TriCamColors.TextMuted

@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Lightweight OpenGL ES 2.0 SurfaceProcessor tuned for Mali-G71 MP2 (Exynos 7904).
  * Renders real-time ColorMatrix LUTs, Hasselblad shadow-toe preservation, optical vignette,
- * simulated variable-aperture DOF bokeh blur (iPhone mode), and 0.5x wide projection fallback.
+ * and simulated variable-aperture DOF bokeh blur (iPhone mode).
  */
 class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListener {
 
@@ -42,7 +42,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
     @Volatile var shadowPreserve: Float = 0f
     @Volatile var blurStrength: Float = 0f
     @Volatile var focusPoint: Pair<Float, Float> = 0.5f to 0.5f
-    @Volatile var wideWarp: Float = 0f
     @Volatile var hybridScale: Float = 1.0f
 
     // EGL / GLES state (GL thread only)
@@ -69,7 +68,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
     private var uBlurStrengthLoc: Int = -1
     private var uFocusPointLoc: Int = -1
     private var uAspectRatioLoc: Int = -1
-    private var uWideWarpLoc: Int = -1
     private var uHybridScaleLoc: Int = -1
 
     private val texMatrix = FloatArray(16)
@@ -102,7 +100,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
         shadowToe: Float,
         dofBlur: Float,
         focusNormalized: Pair<Float, Float>,
-        wideWarpAmount: Float,
         digitalZoomCrop: Float
     ) {
         if (rowMajor4x5.size == 20) {
@@ -124,7 +121,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
         blurStrength = dofBlur.coerceIn(0f, 1f)
         focusPoint = focusNormalized.first.coerceIn(0.05f, 0.95f) to
             (1f - focusNormalized.second.coerceIn(0.05f, 0.95f))
-        wideWarp = wideWarpAmount.coerceIn(0f, 0.35f)
         hybridScale = digitalZoomCrop.coerceAtLeast(1.0f)
     }
 
@@ -219,7 +215,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
         GLES20.glUniform2f(uFocusPointLoc, fp.first, fp.second)
         val aspect = outputSize.width.toFloat() / outputSize.height.coerceAtLeast(1).toFloat()
         GLES20.glUniform1f(uAspectRatioLoc, aspect)
-        GLES20.glUniform1f(uWideWarpLoc, wideWarp)
         GLES20.glUniform1f(uHybridScaleLoc, hybridScale)
 
         vertexBuffer.position(0)
@@ -277,7 +272,6 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
         uBlurStrengthLoc = GLES20.glGetUniformLocation(glProgram, "uBlurStrength")
         uFocusPointLoc = GLES20.glGetUniformLocation(glProgram, "uFocusPoint")
         uAspectRatioLoc = GLES20.glGetUniformLocation(glProgram, "uAspectRatio")
-        uWideWarpLoc = GLES20.glGetUniformLocation(glProgram, "uWideWarp")
         uHybridScaleLoc = GLES20.glGetUniformLocation(glProgram, "uHybridScale")
 
         val textures = IntArray(1)
@@ -390,18 +384,13 @@ class GlCameraEffectProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailabl
             uniform float uBlurStrength;
             uniform vec2 uFocusPoint;
             uniform float uAspectRatio;
-            uniform float uWideWarp;
             uniform float uHybridScale;
 
             varying vec2 vScreenUv;
 
             vec2 sampleScreenUv(vec2 uv) {
                 vec2 centered = (uv - 0.5) / max(uHybridScale, 1.0);
-                if (uWideWarp > 0.001) {
-                    float r2 = dot(centered, centered);
-                    centered *= (1.0 + uWideWarp * r2);
-                }
-                return clamp(centered + 0.5, 0.002, 0.998);
+                return clamp(centered + 0.5, 0.0, 1.0);
             }
 
             vec3 sampleTransformed(vec2 screenUv) {
