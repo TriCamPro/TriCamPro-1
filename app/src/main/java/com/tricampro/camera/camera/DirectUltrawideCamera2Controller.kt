@@ -25,6 +25,8 @@ import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import com.tricampro.camera.model.FlashState
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -46,7 +48,7 @@ class DirectUltrawideCamera2Controller(
 ) {
     companion object {
         private const val TAG = "DirectUltrawideCam2"
-        val PROBE_CAMERA_IDS = listOf("2", "50", "51")
+        val PROBE_CAMERA_IDS = listOf("2", "3", "4", "50", "51")
     }
 
     private var cameraThread: HandlerThread? = null
@@ -68,6 +70,15 @@ class DirectUltrawideCamera2Controller(
 
     private val isActive = AtomicBoolean(false)
     private val openGeneration = AtomicInteger(0)
+
+    @Volatile
+    private var closeLatch: CountDownLatch? = null
+
+    @Volatile
+    private var currentRearSummary: String = ""
+
+    @Volatile
+    private var attemptErrors = mutableListOf<String>()
 
     @Volatile
     private var pendingCaptureCallback: ((Result<ByteArray>) -> Unit)? = null
@@ -114,19 +125,21 @@ class DirectUltrawideCamera2Controller(
 
     fun start(
         textureView: TextureView,
-        preferredCameraId: String? = null
+        probeCameraIds: List<String> = PROBE_CAMERA_IDS,
+        rearSummary: String = ""
     ) {
         val gen = openGeneration.incrementAndGet()
         closeResourcesOnly()
         isActive.set(true)
         boundTextureView = textureView
+        currentRearSummary = rearSummary
+        attemptErrors = mutableListOf()
         applyHardwareColorFilter(textureView, activeColorMatrix)
         ensureThread()
 
-        // Build ordered probe list: preferred ID first (if in known list or non-null), then "2", "50", "51"
         val orderedIds = LinkedHashSet<String>().apply {
-            if (!preferredCameraId.isNullOrBlank()) add(preferredCameraId)
-            addAll(PROBE_CAMERA_IDS)
+            addAll(probeCameraIds)
+            if (isEmpty()) addAll(PROBE_CAMERA_IDS)
         }.toList()
 
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -154,6 +167,24 @@ class DirectUltrawideCamera2Controller(
         }
     }
 
+    private fun formatAccessReason(reason: Int): String = when (reason) {
+        CameraAccessException.CAMERA_DISABLED -> "DISABLED(1)"
+        CameraAccessException.CAMERA_DISCONNECTED -> "DISCONNECTED(2)"
+        CameraAccessException.CAMERA_ERROR -> "ERROR(3)"
+        CameraAccessException.CAMERA_IN_USE -> "CAMERA_IN_USE(4)"
+        CameraAccessException.MAX_CAMERAS_IN_USE -> "MAX_CAMERAS_IN_USE(5)"
+        else -> "REASON_$reason"
+    }
+
+    private fun formatDeviceError(error: Int): String = when (error) {
+        CameraDevice.StateCallback.ERROR_CAMERA_IN_USE -> "IN_USE(1)"
+        CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE -> "MAX_IN_USE(2)"
+        CameraDevice.StateCallback.ERROR_CAMERA_DISABLED -> "DISABLED(3)"
+        CameraDevice.StateCallback.ERROR_CAMERA_DEVICE -> "DEVICE_ERR(4)"
+        CameraDevice.StateCallback.ERROR_CAMERA_SERVICE -> "SERVICE_ERR(5)"
+        else -> "ERR_$error"
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCameraWithFallback(
         probeIds: List<String>,
@@ -165,10 +196,13 @@ class DirectUltrawideCamera2Controller(
         if (gen != openGeneration.get() || !isActive.get()) return
 
         if (index >= probeIds.size) {
-            Log.w(TAG, "All ultrawide Camera2 probe IDs failed: $probeIds")
+            val reasons = if (attemptErrors.isNotEmpty()) attemptErrors.joinToString(", ") else "none"
+            val summaryPart = if (currentRearSummary.isNotBlank()) " | Rear: $currentRearSummary" else ""
+            val diagnostic = "0.5x failed [$reasons]$summaryPart"
+            Log.w(TAG, diagnostic)
             isActive.set(false)
             activeCameraId = null
-            onStateChanged(null, true, "Ultrawide IDs (2, 50, 51) could not be opened")
+            onStateChanged(null, true, diagnostic)
             return
         }
 
@@ -186,17 +220,22 @@ class DirectUltrawideCamera2Controller(
         val chars = try {
             cameraManager.getCameraCharacteristics(candidateId)
         } catch (e: CameraAccessException) {
-            Log.w(TAG, "getCameraCharacteristics($candidateId) failed: ${e.message}")
+            attemptErrors.add("$candidateId:${formatAccessReason(e.reason)}")
+            Log.w(TAG, "getCameraCharacteristics($candidateId) failed: ${e.reason} ${e.message}")
+            openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
+            return
+        } catch (t: IllegalArgumentException) {
+            // Non-existent ID on this device — silently skip from error spam
             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
             return
         } catch (t: Throwable) {
-            Log.w(TAG, "getCameraCharacteristics($candidateId) error: ${t.message}")
+            attemptErrors.add("$candidateId:${t.javaClass.simpleName}")
             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
             return
         }
 
         val facing = chars.get(CameraCharacteristics.LENS_FACING)
-        if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+        if (facing != CameraCharacteristics.LENS_FACING_BACK) {
             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
             return
         }
@@ -249,23 +288,33 @@ class DirectUltrawideCamera2Controller(
                         createCaptureSession(camera, surfaceTexture, chosenPreview, chosenJpeg, gen)
                     }
 
+                    override fun onClosed(camera: CameraDevice) {
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                        }
+                        closeLatch?.countDown()
+                    }
+
                     override fun onDisconnected(camera: CameraDevice) {
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
                         }
+                        closeLatch?.countDown()
                         if (gen == openGeneration.get() && isActive.get()) {
                             activeCameraId = null
-                            onStateChanged(null, true, "Ultrawide camera disconnected")
+                            onStateChanged(null, true, "0.5x ID $candidateId disconnected | Rear: $currentRearSummary")
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
+                        attemptErrors.add("$candidateId:${formatDeviceError(error)}")
                         runCatching { camera.close() }
                         if (cameraDevice === camera) {
                             cameraDevice = null
                         }
-                        Log.w(TAG, "Camera2 ID=$candidateId onError=$error — trying fallback")
+                        closeLatch?.countDown()
+                        Log.w(TAG, "Camera2 ID=$candidateId onError=${formatDeviceError(error)} — trying fallback")
                         if (gen == openGeneration.get() && isActive.get()) {
                             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
                         }
@@ -274,7 +323,9 @@ class DirectUltrawideCamera2Controller(
                 handler
             )
         } catch (e: CameraAccessException) {
-            Log.w(TAG, "openCamera($candidateId) threw CameraAccessException: ${e.message}")
+            val reasonText = formatAccessReason(e.reason)
+            attemptErrors.add("$candidateId:$reasonText")
+            Log.w(TAG, "openCamera($candidateId) threw CameraAccessException($reasonText): ${e.message}")
             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
         } catch (e: SecurityException) {
             Log.w(TAG, "openCamera($candidateId) threw SecurityException: ${e.message}")
@@ -282,6 +333,7 @@ class DirectUltrawideCamera2Controller(
             activeCameraId = null
             onStateChanged(null, true, "Camera permission required")
         } catch (t: Throwable) {
+            attemptErrors.add("$candidateId:${t.javaClass.simpleName}")
             Log.w(TAG, "openCamera($candidateId) threw ${t.javaClass.simpleName}: ${t.message}")
             openCameraWithFallback(probeIds, index + 1, textureView, surfaceTexture, gen)
         }
@@ -502,7 +554,7 @@ class DirectUltrawideCamera2Controller(
             ?: pool.first()
     }
 
-    private fun closeResourcesOnly() {
+    private fun closeResourcesOnly(): CountDownLatch? {
         val pending = pendingCaptureCallback
         pendingCaptureCallback = null
         pending?.invoke(Result.failure(InterruptedException("Ultrawide session closed")))
@@ -511,8 +563,16 @@ class DirectUltrawideCamera2Controller(
         runCatching { captureSession?.close() }
         captureSession = null
 
-        runCatching { cameraDevice?.close() }
+        val dev = cameraDevice
         cameraDevice = null
+        val latch = if (dev != null) {
+            CountDownLatch(1).also {
+                closeLatch = it
+                runCatching { dev.close() }.onFailure { _ -> it.countDown() }
+            }
+        } else {
+            null
+        }
 
         runCatching { imageReader?.close() }
         imageReader = null
@@ -522,6 +582,7 @@ class DirectUltrawideCamera2Controller(
 
         previewRequestBuilder = null
         activeCameraId = null
+        return latch
     }
 
     fun stop() {
@@ -531,6 +592,27 @@ class DirectUltrawideCamera2Controller(
         boundTextureView?.surfaceTextureListener = null
         boundTextureView?.setLayerType(View.LAYER_TYPE_NONE, null)
         boundTextureView = null
+    }
+
+    /**
+     * Stops the direct Camera2 device and waits up to [timeoutMs] for CameraDevice.StateCallback.onClosed
+     * so CameraX rebinding never collides with CAMERA_IN_USE. Call from a background thread (Dispatchers.IO).
+     */
+    fun stopAndAwaitClose(timeoutMs: Long = 350L) {
+        openGeneration.incrementAndGet()
+        isActive.set(false)
+        val latch = closeResourcesOnly()
+        boundTextureView?.let { tv ->
+            tv.post {
+                tv.surfaceTextureListener = null
+                tv.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
+        }
+        boundTextureView = null
+        if (latch != null) {
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+            closeLatch = null
+        }
     }
 
     fun release() {

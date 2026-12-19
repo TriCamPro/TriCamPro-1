@@ -1,6 +1,7 @@
 package com.tricampro.camera.camera
 
 import android.content.Context
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Build
@@ -15,16 +16,26 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.Recorder
 import com.tricampro.camera.model.HardwareCapabilitiesInfo
 import com.tricampro.camera.model.LensOption
+import java.util.Locale
 
 data class RearLensDescriptor(
     val cameraId: String,
     val focalLengthMm: Float,
+    val pixelWidth: Int,
+    val pixelHeight: Int,
+    val totalPixels: Long,
     val intrinsicZoomRatio: Float,
     val isLogicalMultiCam: Boolean,
     val isFixedFocus: Boolean,
     val physicalSubIds: Set<String>,
     val cameraInfo: CameraInfo?
-)
+) {
+    val resolutionLabel: String
+        get() = if (pixelWidth > 0 && pixelHeight > 0) "${pixelWidth}x${pixelHeight}" else "?x?"
+
+    val shortSummary: String
+        get() = String.format(Locale.US, "ID%s:%s(%.1fmm)", cameraId, resolutionLabel, focalLengthMm)
+}
 
 data class ResolvedLensSelection(
     val selector: CameraSelector,
@@ -35,17 +46,19 @@ data class ResolvedLensSelection(
 )
 
 /**
- * Discovers real physical rear lenses via direct CameraManager.cameraIdList scanning AND explicit
- * probing of known Samsung Exynos 7904 secondary rear ultrawide Camera2 IDs ("2", "50", "51"),
- * because Samsung firmware hides secondary physical rear sensors from ProcessCameraProvider.availableCameraInfos.
- * Also detects fixed-focus sensors (such as Galaxy A30's 5MP f/2.2 12mm ultrawide) so tap-to-focus
- * metering is safely skipped.
+ * Discovers real physical rear lenses on Samsung Galaxy A30 (Exynos 7904) by scanning
+ * CameraManager.cameraIdList AND explicitly probing IDs "0" through "10" (plus "50", "51").
+ *
+ * Strictly assigns lenses by SENSOR_INFO_PIXEL_ARRAY_SIZE and LENS_INFO_AVAILABLE_FOCAL_LENGTHS:
+ * - Main 1.0x (and 2x/5x/8x): Largest pixel count / longest focal length (~16MP 4608x3456, ~3.9mm).
+ * - Ultrawide 0.5x: Smaller pixel count / shorter focal length (~5MP 2576x1932, ~1.8mm).
  */
 class LensManager(private val context: Context) {
 
     private companion object {
         const val TAG = "TriCamLensManager"
-        val SAMSUNG_ULTRAWIDE_PROBE_IDS = listOf("2", "50", "51")
+        val NUMERIC_PROBE_IDS = (0..10).map { it.toString() }
+        val SAMSUNG_EXTRA_IDS = listOf("50", "51")
     }
 
     private fun checkIsFixedFocus(
@@ -77,20 +90,28 @@ class LensManager(private val context: Context) {
             }
         }
 
-        // Explicitly combine CameraManager.cameraIdList + Samsung known hidden ultrawide IDs + CameraX IDs
+        // Scan CameraManager.cameraIdList + IDs "0".."10" + Samsung extra IDs + CameraX IDs
         val probedIds = LinkedHashSet<String>()
         runCatching { cameraManager?.cameraIdList?.let { probedIds.addAll(it) } }
-        probedIds.addAll(SAMSUNG_ULTRAWIDE_PROBE_IDS)
+        probedIds.addAll(NUMERIC_PROBE_IDS)
+        probedIds.addAll(SAMSUNG_EXTRA_IDS)
         probedIds.addAll(cameraXInfoById.keys)
 
         val discovered = mutableListOf<RearLensDescriptor>()
 
         for (id in probedIds) {
-            val chars = runCatching { cameraManager?.getCameraCharacteristics(id) }.getOrNull()
+            val chars = try {
+                cameraManager?.getCameraCharacteristics(id)
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: CameraAccessException) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
             val cInfo = cameraXInfoById[id]
             val c2Info = cInfo?.let { runCatching { Camera2CameraInfo.from(it) }.getOrNull() }
 
-            // Skip IDs that neither respond to CameraManager nor appear in CameraX
             if (chars == null && c2Info == null) continue
 
             val facing = chars?.get(CameraCharacteristics.LENS_FACING)
@@ -100,7 +121,13 @@ class LensManager(private val context: Context) {
 
             val focalLengths = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                 ?: c2Info?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-            val minFocal = focalLengths?.minOrNull() ?: Float.MAX_VALUE
+            val firstFocal = focalLengths?.firstOrNull() ?: 0f
+
+            val pixelArray = chars?.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                ?: c2Info?.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val pxW = pixelArray?.width ?: 0
+            val pxH = pixelArray?.height ?: 0
+            val totalPx = pxW.toLong() * pxH.toLong()
 
             val caps = chars?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
                 ?: c2Info?.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
@@ -120,7 +147,10 @@ class LensManager(private val context: Context) {
 
             discovered += RearLensDescriptor(
                 cameraId = id,
-                focalLengthMm = if (minFocal == Float.MAX_VALUE) 4.0f else minFocal,
+                focalLengthMm = firstFocal,
+                pixelWidth = pxW,
+                pixelHeight = pxH,
+                totalPixels = totalPx,
                 intrinsicZoomRatio = intrinsicZoom,
                 isLogicalMultiCam = isLogical,
                 isFixedFocus = fixedFocus,
@@ -131,85 +161,90 @@ class LensManager(private val context: Context) {
 
         Log.d(
             TAG,
-            "Probed IDs=${probedIds.toList()} | Rear lenses=" + discovered.joinToString {
-                "id=${it.cameraId}(focal=${it.focalLengthMm}mm, zoom=${it.intrinsicZoomRatio}, ff=${it.isFixedFocus}, cx=${it.cameraInfo != null}, logical=${it.isLogicalMultiCam})"
+            "Rear lenses (${discovered.size}): " + discovered.joinToString(" | ") {
+                "${it.shortSummary}, px=${it.totalPixels}, ff=${it.isFixedFocus}, cx=${it.cameraInfo != null}, logical=${it.isLogicalMultiCam}"
             }
         )
         return discovered to probedIds.toList()
     }
 
     /**
-     * Picks the physical 1.0x main rear camera (prefers Camera ID "0", otherwise longest focal length).
+     * Picks the Main 1.0x rear camera strictly by largest pixel count, then longest focal length
+     * (Galaxy A30: 16MP ~4608x3456, ~3.9mm). Never blindly assumes ID "0".
      */
     private fun findMainRearLens(lenses: List<RearLensDescriptor>): RearLensDescriptor? {
         val bindable = lenses.filter { it.cameraInfo != null }
         val pool = bindable.ifEmpty { lenses }
-        return pool.firstOrNull { it.cameraId == "0" }
-            ?: pool.maxByOrNull { it.focalLengthMm }
+        return pool.maxWithOrNull(
+            compareBy<RearLensDescriptor> { it.totalPixels }
+                .thenBy { it.focalLengthMm }
+        )
     }
 
     /**
-     * Finds any real secondary rear ultrawide camera (e.g., Galaxy A30 Camera ID "2", "50", or "51"
-     * with ~1.7mm–2.2mm focal length / 12mm–13mm 35mm-equiv vs ~3.9mm / 26mm main lens).
-     * Even if CameraX's availableCameraInfos omits the Samsung hidden ID, we still return it
-     * with an exact Camera2-ID filter so 0.5x stays unlocked and attempts direct binding.
+     * Picks the Ultrawide 0.5x rear camera strictly by smaller pixel count / shorter focal length
+     * than the Main 1.0x camera (Galaxy A30: 5MP ~2576x1932, ~1.8mm).
      */
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun findPhysicalUltrawide(
-        provider: ProcessCameraProvider,
+    private fun findUltrawideRearLens(
         lenses: List<RearLensDescriptor>,
         main: RearLensDescriptor?
-    ): Pair<RearLensDescriptor, CameraSelector>? {
+    ): RearLensDescriptor? {
         if (main == null) return null
+        val others = lenses.filter { it.cameraId != main.cameraId }
+        if (others.isEmpty()) return null
 
-        val secondaryRearCandidates = lenses
-            .filter { it.cameraId != main.cameraId }
-            .filter { cand ->
-                val shorterThanMain = cand.focalLengthMm < main.focalLengthMm * 0.82f
-                val ultrawideFocalRange = cand.focalLengthMm in 1.0f..2.6f
-                val lowIntrinsicZoom = cand.intrinsicZoomRatio < 0.85f
-                val knownSamsungWide = cand.cameraId in SAMSUNG_ULTRAWIDE_PROBE_IDS &&
-                    cand.focalLengthMm <= main.focalLengthMm
-                shorterThanMain || ultrawideFocalRange || lowIntrinsicZoom || knownSamsungWide
-            }
+        // Prefer clearly smaller resolution or shorter focal length than main
+        val trueWide = others.filter { cand ->
+            val smallerSensor = main.totalPixels > 0L && cand.totalPixels in 1L until main.totalPixels
+            val shorterFocal = main.focalLengthMm > 0f && cand.focalLengthMm > 0f &&
+                cand.focalLengthMm < main.focalLengthMm * 0.85f
+            val wideFocalRange = cand.focalLengthMm in 1.0f..2.6f
+            smallerSensor || shorterFocal || wideFocalRange
+        }
+
+        val candidates = trueWide.ifEmpty { others }
+        return candidates.minWithOrNull(
+            compareBy<RearLensDescriptor> { if (it.totalPixels > 0L) it.totalPixels else Long.MAX_VALUE }
+                .thenBy { if (it.focalLengthMm > 0f) it.focalLengthMm else Float.MAX_VALUE }
+        )
+    }
+
+    fun formatRearSummary(lenses: List<RearLensDescriptor>): String {
+        if (lenses.isEmpty()) return "None"
+        return lenses.sortedByDescending { it.totalPixels }.joinToString(", ") { it.shortSummary }
+    }
+
+    /**
+     * Returns an ordered list of Camera2 IDs to probe for direct 0.5x ultrawide opening,
+     * sorted smallest-pixel-count / shortest-focal-length first, strictly excluding the Main 1.0x ID.
+     */
+    fun getUltrawideProbeOrder(provider: ProcessCameraProvider): Pair<List<String>, String> {
+        val (rearLenses, _) = discoverRearLenses(provider)
+        val main = findMainRearLens(rearLenses)
+        val mainId = main?.cameraId
+        val summary = formatRearSummary(rearLenses)
+
+        val orderedIds = LinkedHashSet<String>()
+
+        // 1. Discovered secondary rear cameras sorted by smallest sensor / shortest focal length first
+        val secondarySorted = rearLenses
+            .filter { it.cameraId != mainId }
             .sortedWith(
-                compareBy<RearLensDescriptor> { it.cameraInfo == null }
-                    .thenBy { it.focalLengthMm }
+                compareBy<RearLensDescriptor> { if (it.totalPixels > 0L) it.totalPixels else Long.MAX_VALUE }
+                    .thenBy { if (it.focalLengthMm > 0f) it.focalLengthMm else Float.MAX_VALUE }
             )
+        for (cand in secondarySorted) {
+            orderedIds.add(cand.cameraId)
+        }
 
-        // 1. Prefer a candidate directly confirmed by CameraX hasCamera()
-        for (candidate in secondaryRearCandidates) {
-            val strictSelector = buildExactSelectorForCameraId(candidate.cameraId)
-            if (runCatching { provider.hasCamera(strictSelector) }.getOrDefault(false)) {
-                return candidate to strictSelector
+        // 2. Explicitly append known Samsung Exynos secondary IDs (excluding mainId)
+        for (fallbackId in listOf("2", "3", "4", "50", "51")) {
+            if (fallbackId != mainId) {
+                orderedIds.add(fallbackId)
             }
         }
 
-        // 2. Next, check if a logical multi-camera exposes the physical ultrawide sub-ID with minZoom < 0.85x
-        val firstCmCandidate = secondaryRearCandidates.firstOrNull()
-        if (firstCmCandidate != null) {
-            val logicalOwner = lenses.firstOrNull {
-                it.isLogicalMultiCam &&
-                    it.cameraInfo != null &&
-                    it.physicalSubIds.contains(firstCmCandidate.cameraId) &&
-                    (it.cameraInfo.zoomState.value?.minZoomRatio ?: 1.0f) < 0.85f
-            }
-            if (logicalOwner != null) {
-                return firstCmCandidate.copy(cameraInfo = logicalOwner.cameraInfo) to
-                    buildExactSelectorForCameraId(logicalOwner.cameraId)
-            }
-
-            // 3. Direct bind attempt for hidden Samsung Camera2 ID ("2", "50", "51") discovered via CameraManager
-            return firstCmCandidate to buildExactSelectorForCameraId(firstCmCandidate.cameraId)
-        }
-
-        // 4. Final fallback: logical main camera natively exposing hardware minZoomRatio < 0.85x
-        val minHwZoom = main.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1.0f
-        if (main.isLogicalMultiCam && minHwZoom < 0.85f) {
-            return main to buildExactSelectorForCameraId(main.cameraId)
-        }
-
-        return null
+        return orderedIds.toList() to summary
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -239,42 +274,30 @@ class LensManager(private val context: Context) {
     }
 
     /**
-     * Returns a ResolvedLensSelection ONLY if CameraX itself exposes and can bind a secondary
-     * rear ultrawide lens (or logical multi-cam with minZoom < 0.85x). Returns null on devices
-     * like Samsung Galaxy A30 where firmware hides Camera ID "2" from CameraX so the caller can
-     * immediately switch to DirectUltrawideCamera2Controller.
+     * Returns a ResolvedLensSelection ONLY if CameraX itself exposes and can bind the identified
+     * smaller/shorter-focal ultrawide rear camera (or a logical multi-cam with minZoom < 0.85x).
+     * Never returns the Main 1.0x single-sensor lens.
      */
     @OptIn(ExperimentalCamera2Interop::class)
     fun findCameraXExposedUltrawide(provider: ProcessCameraProvider): ResolvedLensSelection? {
         val (rearLenses, _) = discoverRearLenses(provider)
         val main = findMainRearLens(rearLenses) ?: return null
+        val wide = findUltrawideRearLens(rearLenses, main)
 
-        val secondaryCandidates = rearLenses
-            .filter { it.cameraId != main.cameraId }
-            .filter { cand ->
-                val shorterThanMain = cand.focalLengthMm < main.focalLengthMm * 0.82f
-                val ultrawideFocalRange = cand.focalLengthMm in 1.0f..2.6f
-                val lowIntrinsicZoom = cand.intrinsicZoomRatio < 0.85f
-                val knownSamsungWide = cand.cameraId in SAMSUNG_ULTRAWIDE_PROBE_IDS &&
-                    cand.focalLengthMm <= main.focalLengthMm
-                shorterThanMain || ultrawideFocalRange || lowIntrinsicZoom || knownSamsungWide
-            }
-            .sortedWith(compareBy<RearLensDescriptor> { it.cameraInfo == null }.thenBy { it.focalLengthMm })
-
-        for (candidate in secondaryCandidates) {
-            val strictSelector = buildExactSelectorForCameraId(candidate.cameraId)
+        if (wide != null && wide.cameraInfo != null) {
+            val strictSelector = buildExactSelectorForCameraId(wide.cameraId)
             if (runCatching { provider.hasCamera(strictSelector) }.getOrDefault(false)) {
                 return ResolvedLensSelection(
                     selector = strictSelector,
-                    cameraId = candidate.cameraId,
+                    cameraId = wide.cameraId,
                     initialZoomRatio = 1.0f,
                     usingPhysicalUltrawide = true,
-                    isFixedFocus = candidate.isFixedFocus
+                    isFixedFocus = wide.isFixedFocus
                 )
             }
         }
 
-        // Check logical multi-camera wrapping an ultrawide sub-sensor with hardware minZoom < 0.85x
+        // Check logical multi-camera with hardware minZoom < 0.85x
         val logicalWide = rearLenses.firstOrNull {
             it.isLogicalMultiCam &&
                 it.cameraInfo != null &&
@@ -314,25 +337,11 @@ class LensManager(private val context: Context) {
         val main = findMainRearLens(rearLenses)
 
         if (targetLens == LensOption.ULTRAWIDE) {
-            val ultra = findPhysicalUltrawide(provider, rearLenses, main)
-            if (ultra != null) {
-                val (desc, selector) = ultra
-                val isDedicatedPhysical = desc.cameraId != main?.cameraId
-                val zoomRatio = if (isDedicatedPhysical) {
-                    1.0f
-                } else {
-                    (desc.cameraInfo?.zoomState?.value?.minZoomRatio ?: 0.5f).coerceAtMost(1.0f)
-                }
-                return ResolvedLensSelection(
-                    selector = selector,
-                    cameraId = desc.cameraId,
-                    initialZoomRatio = zoomRatio,
-                    usingPhysicalUltrawide = true,
-                    isFixedFocus = desc.isFixedFocus
-                )
-            }
+            val cxWide = findCameraXExposedUltrawide(provider)
+            if (cxWide != null) return cxWide
         }
 
+        // Strictly bind 1.0x, 2x, 5x, and 8x to the highest-resolution / longest-focal rear lens
         val mainSelector = if (main != null) {
             buildMainSelector(main.cameraId)
         } else {
@@ -355,7 +364,8 @@ class LensManager(private val context: Context) {
     ): HardwareCapabilitiesInfo {
         val (rearLenses, probedIds) = discoverRearLenses(provider)
         val main = findMainRearLens(rearLenses)
-        val ultra = findPhysicalUltrawide(provider, rearLenses, main)?.first
+        val ultra = findUltrawideRearLens(rearLenses, main)
+        val summary = formatRearSummary(rearLenses)
 
         val c2Info = runCatching { Camera2CameraInfo.from(activeCameraInfo) }.getOrNull()
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
@@ -409,12 +419,15 @@ class LensManager(private val context: Context) {
             hasPhysicalUltrawide = ultra != null,
             ultrawideCameraId = ultra?.cameraId,
             ultrawideFocalMm = ultra?.focalLengthMm,
+            ultrawidePixelSize = ultra?.resolutionLabel,
             ultrawideIsFixedFocus = ultra?.isFixedFocus ?: true,
             activeCameraIsFixedFocus = activeFixedFocus,
             mainCameraId = main?.cameraId ?: c2Info?.cameraId ?: "0",
             mainFocalMm = main?.focalLengthMm,
+            mainPixelSize = main?.resolutionLabel,
             detectedRearCameraIds = rearLenses.map { it.cameraId },
             probedCameraIds = probedIds,
+            rearCameraSummary = summary,
             supportsManualSensor = supportsManualSensor && expTimeRange != null && isoRange != null,
             exposureTimeRangeNs = (expTimeRange?.lower ?: 100_000L)..(expTimeRange?.upper ?: 1_000_000_000L),
             isoRange = (isoRange?.lower ?: 100)..(isoRange?.upper ?: 3200),

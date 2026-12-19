@@ -303,14 +303,18 @@ fun SettingsBottomSheet(
                     }
                     else -> "Direct probe (2/50/51)"
                 }
-                val rearList = if (state.hardwareInfo.detectedRearCameraIds.isNotEmpty()) {
-                    state.hardwareInfo.detectedRearCameraIds.joinToString(",")
-                } else {
-                    state.hardwareInfo.mainCameraId
+                val rearList = state.hardwareInfo.rearCameraSummary.ifBlank {
+                    "ID${state.hardwareInfo.mainCameraId}"
                 }
                 Text(
-                    text = "Rear IDs: [$rearList] · 0.5x: $ultraStatus · Video: 1080p 30fps",
+                    text = "Main 1x: ID ${state.hardwareInfo.mainCameraId} (${state.hardwareInfo.mainPixelSize ?: "?"}) · 0.5x: $ultraStatus",
                     fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TriCamColors.TextMuted
+                )
+                Text(
+                    text = "Rear: $rearList",
+                    fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = TriCamColors.TextMuted
                 )

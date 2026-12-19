@@ -18,6 +18,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.TextureView
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -159,15 +160,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 showTransientBanner("0.5x Ultrawide · Camera2 ID $activeId")
             } else if (err != null) {
+                Toast.makeText(appContext, err, Toast.LENGTH_LONG).show()
                 _uiState.update {
                     it.copy(
                         isUsingDirectCamera2Ultrawide = false,
                         directUltrawideCameraId = null,
                         activeLens = LensOption.MAIN,
-                        currentZoom = 1.0f,
-                        statusBanner = err
+                        currentZoom = 1.0f
                     )
                 }
+                showTransientBanner(err, durationMs = 6500L)
                 rebindIfReady()
             }
         }
@@ -184,6 +186,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var lastSurfaceProvider: Preview.SurfaceProvider? = null
     private var lastLifecycleOwner: LifecycleOwner? = null
     private var directTextureViewRef: TextureView? = null
+    private var pendingProbeIds: List<String> = DirectUltrawideCamera2Controller.PROBE_CAMERA_IDS
+    private var pendingRearSummary: String = ""
+    private val bindGeneration = AtomicLong(0L)
     private var initializedGallery = false
 
     init {
@@ -235,39 +240,60 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         lastLifecycleOwner = lifecycleOwner
         lastSurfaceProvider = surfaceProvider
 
+        val myBindGen = bindGeneration.incrementAndGet()
+
         viewModelScope.launch {
             val provider = cameraProvider ?: ProcessCameraProvider.getInstance(appContext).await().also {
                 cameraProvider = it
             }
+            if (myBindGen != bindGeneration.get()) return@launch
 
             val state = _uiState.value
 
-            // Handle 0.5x Ultrawide: try CameraX first, else cleanly unbind CameraX and open direct Camera2 (ID "2" -> "50" -> "51")
+            // Handle 0.5x Ultrawide: try CameraX first, else unbind CameraX and wait briefly before opening direct Camera2
             if (!state.isFrontCamera && state.activeLens == LensOption.ULTRAWIDE && state.captureMode != CaptureMode.VIDEO) {
                 val cameraXWide = lensManager.findCameraXExposedUltrawide(provider)
                 if (cameraXWide == null) {
+                    val (probeIds, rearSummary) = lensManager.getUltrawideProbeOrder(provider)
+                    pendingProbeIds = probeIds
+                    pendingRearSummary = rearSummary
+
                     provider.unbindAll()
                     boundCamera = null
                     imageCapture = null
                     videoCapture = null
+
+                    // Brief release window so Exynos 7904 HAL finishes closing CameraX device (avoids CAMERA_IN_USE)
+                    delay(220L)
+                    if (myBindGen != bindGeneration.get()) return@launch
+
                     directUltrawide.updateFilterColorMatrix(state.activeFilter.colorMatrix)
                     directUltrawide.updateFlashState(state.flashState)
                     _uiState.update {
                         it.copy(
                             isUsingDirectCamera2Ultrawide = true,
-                            directUltrawideCameraId = it.hardwareInfo.ultrawideCameraId
+                            directUltrawideCameraId = probeIds.firstOrNull(),
+                            hardwareInfo = it.hardwareInfo.copy(rearCameraSummary = rearSummary)
                         )
                     }
                     directTextureViewRef?.let { tv ->
-                        directUltrawide.start(tv, preferredCameraId = state.hardwareInfo.ultrawideCameraId)
+                        directUltrawide.start(
+                            textureView = tv,
+                            probeCameraIds = probeIds,
+                            rearSummary = rearSummary
+                        )
                     }
                     return@launch
                 }
             }
 
-            // Switching to 1.0x/tele/front or CameraX-exposed ultrawide: close any direct Camera2 session first
+            // Switching to 1.0x/tele/front or CameraX-exposed ultrawide: fully close direct Camera2 before rebinding CameraX
             if (directUltrawide.isRunning() || state.isUsingDirectCamera2Ultrawide) {
-                directUltrawide.stop()
+                withContext(Dispatchers.IO) {
+                    directUltrawide.stopAndAwaitClose(timeoutMs = 350L)
+                }
+                delay(80L)
+                if (myBindGen != bindGeneration.get()) return@launch
                 _uiState.update {
                     it.copy(
                         isUsingDirectCamera2Ultrawide = false,
@@ -361,22 +387,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     provider.unbindAll()
                     provider.bindToLifecycle(lifecycleOwner, resolved.selector, useCaseGroupBuilder.build())
                 } catch (_: Throwable) {
-                    // If CameraX ultrawide bind failed, fall back directly to Camera2 ID "2" -> "50" -> "51"
+                    // If CameraX ultrawide bind failed, fall back directly to Camera2 ordered probe IDs
                     if (state.activeLens == LensOption.ULTRAWIDE && !state.isFrontCamera && state.captureMode != CaptureMode.VIDEO) {
+                        val (probeIds, rearSummary) = lensManager.getUltrawideProbeOrder(provider)
+                        pendingProbeIds = probeIds
+                        pendingRearSummary = rearSummary
+
                         provider.unbindAll()
                         boundCamera = null
                         imageCapture = null
                         videoCapture = null
+                        delay(220L)
+                        if (myBindGen != bindGeneration.get()) return@launch
+
                         directUltrawide.updateFilterColorMatrix(state.activeFilter.colorMatrix)
                         directUltrawide.updateFlashState(state.flashState)
                         _uiState.update {
                             it.copy(
                                 isUsingDirectCamera2Ultrawide = true,
-                                directUltrawideCameraId = resolved.cameraId
+                                directUltrawideCameraId = probeIds.firstOrNull(),
+                                hardwareInfo = it.hardwareInfo.copy(rearCameraSummary = rearSummary)
                             )
                         }
                         directTextureViewRef?.let { tv ->
-                            directUltrawide.start(tv, preferredCameraId = resolved.cameraId)
+                            directUltrawide.start(
+                                textureView = tv,
+                                probeCameraIds = probeIds,
+                                rearSummary = rearSummary
+                            )
                         }
                         return@launch
                     } else {
@@ -385,6 +423,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
+            if (myBindGen != bindGeneration.get()) return@launch
             boundCamera = camera
             val hwCaps = lensManager.inspectCapabilities(provider, camera.cameraInfo)
             _uiState.update { it.copy(hardwareInfo = hwCaps) }
@@ -407,7 +446,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (s.isUsingDirectCamera2Ultrawide && !s.isFrontCamera && s.activeLens == LensOption.ULTRAWIDE) {
             directUltrawide.updateFilterColorMatrix(s.activeFilter.colorMatrix)
             directUltrawide.updateFlashState(s.flashState)
-            directUltrawide.start(textureView, preferredCameraId = s.directUltrawideCameraId ?: s.hardwareInfo.ultrawideCameraId)
+            directUltrawide.start(
+                textureView = textureView,
+                probeCameraIds = pendingProbeIds,
+                rearSummary = pendingRearSummary.ifBlank { s.hardwareInfo.rearCameraSummary }
+            )
         }
     }
 
@@ -428,7 +471,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (s.isUsingDirectCamera2Ultrawide && !s.isFrontCamera && s.activeLens == LensOption.ULTRAWIDE && tv != null && !directUltrawide.isRunning()) {
             directUltrawide.updateFilterColorMatrix(s.activeFilter.colorMatrix)
             directUltrawide.updateFlashState(s.flashState)
-            directUltrawide.start(tv, preferredCameraId = s.directUltrawideCameraId ?: s.hardwareInfo.ultrawideCameraId)
+            directUltrawide.start(
+                textureView = tv,
+                probeCameraIds = pendingProbeIds,
+                rearSummary = pendingRearSummary.ifBlank { s.hardwareInfo.rearCameraSummary }
+            )
         }
     }
 
@@ -492,14 +539,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isRecording) return
         val prevMode = _uiState.value.captureMode
         if (mode == CaptureMode.VIDEO && _uiState.value.isUsingDirectCamera2Ultrawide) {
-            directUltrawide.stop()
             _uiState.update {
                 it.copy(
                     captureMode = mode,
                     activeLens = LensOption.MAIN,
                     currentZoom = 1.0f,
-                    isUsingDirectCamera2Ultrawide = false,
-                    directUltrawideCameraId = null,
                     statusBanner = "Video uses main 1.0x lens"
                 )
             }
@@ -532,15 +576,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val switchingPhysicalWide = (prevLens == LensOption.ULTRAWIDE) != (lens == LensOption.ULTRAWIDE)
         if (switchingPhysicalWide || (wasDirect && lens != LensOption.ULTRAWIDE)) {
-            if (lens != LensOption.ULTRAWIDE) {
-                directUltrawide.stop()
-                _uiState.update {
-                    it.copy(
-                        isUsingDirectCamera2Ultrawide = false,
-                        directUltrawideCameraId = null
-                    )
-                }
-            }
+            // bindCamera() will await directUltrawide.stopAndAwaitClose() before rebinding CameraX
             rebindIfReady()
         } else if (!wasDirect) {
             boundCamera?.let { applyZoomToCamera(it, lens.zoomRatio, lens.zoomRatio) }
@@ -572,18 +608,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleFrontBackCamera() {
         if (_uiState.value.isRecording) return
-        if (directUltrawide.isRunning() || _uiState.value.isUsingDirectCamera2Ultrawide) {
-            directUltrawide.stop()
-        }
         _uiState.update {
             it.copy(
                 isFrontCamera = !it.isFrontCamera,
                 activeLens = LensOption.MAIN,
-                currentZoom = 1.0f,
-                isUsingDirectCamera2Ultrawide = false,
-                directUltrawideCameraId = null
+                currentZoom = 1.0f
             )
         }
+        // bindCamera() will await directUltrawide.stopAndAwaitClose() before rebinding CameraX
         rebindIfReady()
     }
 
@@ -971,11 +1003,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun showTransientBanner(message: String) {
+    private fun showTransientBanner(message: String, durationMs: Long = 1800L) {
         statusClearJob?.cancel()
         _uiState.update { it.copy(statusBanner = message) }
         statusClearJob = viewModelScope.launch {
-            delay(1800)
+            delay(durationMs)
             _uiState.update { current ->
                 if (current.statusBanner == message) current.copy(statusBanner = null) else current
             }

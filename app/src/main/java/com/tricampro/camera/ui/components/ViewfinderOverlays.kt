@@ -144,7 +144,7 @@ fun ViewfinderOverlays(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 12.dp)
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp)
         ) {
             val label = when {
                 state.captureMode == CaptureMode.NIGHT && state.isNightCapturing ->
@@ -161,8 +161,9 @@ fun ViewfinderOverlays(
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 4,
                 modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.80f), RoundedCornerShape(8.dp))
                     .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             )
