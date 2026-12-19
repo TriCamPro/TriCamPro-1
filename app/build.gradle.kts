@@ -82,4 +82,5 @@ dependencies {
     implementation(libs.kotlinx.coroutines.guava)
     implementation(libs.androidx.concurrent.futures.ktx)
     implementation(libs.mlkit.segmentation.selfie)
+    implementation(libs.opencv)
 }

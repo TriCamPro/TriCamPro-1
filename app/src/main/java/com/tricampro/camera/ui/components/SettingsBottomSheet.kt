@@ -307,21 +307,21 @@ fun SettingsBottomSheet(
 
             HorizontalDivider(color = TriCamColors.BorderHairline)
 
-            // Shutter Sound Toggle
+            // Camera Sound (Shutter & Timer Beeps) Toggle — persisted via DataStore, default ON
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = "Shutter Sound",
-                        fontSize = 15.sp,
+                        text = "Camera Sound (Shutter & Timer Beeps)",
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TriCamColors.TextPrimary
                     )
                     Text(
-                        text = "Audible click on photo capture",
+                        text = "Shutter clicks, video start/stop tones, and self-timer countdown beeps",
                         fontSize = 12.sp,
                         color = TriCamColors.TextMuted
                     )

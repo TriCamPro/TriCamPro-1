@@ -42,6 +42,7 @@ import com.tricampro.camera.viewmodel.CameraViewModel
 @Composable
 fun CameraScreen(viewModel: CameraViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val panoramaStripThumbs by viewModel.panoramaStripThumbs.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showSettings by remember { mutableStateOf(false) }
@@ -161,7 +162,10 @@ fun CameraScreen(viewModel: CameraViewModel) {
                     )
                 }
 
-                ViewfinderOverlays(state = state)
+                ViewfinderOverlays(
+                    state = state,
+                    panoramaStripThumbs = panoramaStripThumbs
+                )
 
                 // Instant non-blocking shutter flash overlay
                 if (flashAlpha.value > 0.01f) {
