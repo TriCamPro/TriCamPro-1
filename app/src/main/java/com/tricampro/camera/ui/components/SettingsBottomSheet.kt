@@ -385,7 +385,7 @@ fun SettingsBottomSheet(
                         color = TriCamColors.TextPrimary
                     )
                     Text(
-                        text = "Use bright white display glow to light selfies when Flash is ON or AUTO in low light",
+                        text = "Warning: Temporarily boosts screen to maximum brightness to light up selfies in the dark. Turn OFF if too bright.",
                         fontSize = 12.sp,
                         color = TriCamColors.TextMuted
                     )

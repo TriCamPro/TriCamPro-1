@@ -294,13 +294,13 @@ fun CameraScreen(
             }
         }
 
-        // White screen-flash overlay is strictly restricted to the front selfie camera when enabled
+        // Warm ivory screen-flash overlay is strictly restricted to the front selfie camera when enabled
         if (shouldShowFrontScreenFlash) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(100f)
-                    .background(Color.White)
+                    .background(Color(0xFFFFF8E7))
             )
         }
     }
