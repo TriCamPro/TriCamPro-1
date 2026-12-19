@@ -412,7 +412,8 @@ class LensManager(private val context: Context) {
             false
         }
 
-        val maxZoom = (activeCameraInfo.zoomState.value?.maxZoomRatio ?: 8.0f).coerceAtLeast(8.0f)
+        val rawMaxZoom = activeCameraInfo.zoomState.value?.maxZoomRatio
+        val maxZoom = if (rawMaxZoom != null && rawMaxZoom > 1.0f) rawMaxZoom else 8.0f
 
         return HardwareCapabilitiesInfo(
             hardwareLevelLabel = levelLabel,

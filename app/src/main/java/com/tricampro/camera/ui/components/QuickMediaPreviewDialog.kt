@@ -14,6 +14,9 @@ import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -22,6 +25,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,21 +73,30 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -87,10 +105,12 @@ import androidx.exifinterface.media.ExifInterface
 import com.tricampro.camera.model.GalleryMediaItem
 import com.tricampro.camera.ui.theme.TriCamColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 private data class MediaExifDetails(
     val modelLabel: String,
@@ -227,9 +247,11 @@ fun QuickMediaPreviewDialog(
                     initialPage = safeInitial,
                     pageCount = { items.size }
                 )
+                var isCurrentPageZoomed by remember { mutableStateOf(false) }
 
                 LaunchedEffect(pagerState.currentPage) {
                     selectedPagerIndex = pagerState.currentPage
+                    isCurrentPageZoomed = false
                 }
 
                 val currentItem = items.getOrNull(pagerState.currentPage)
@@ -297,12 +319,20 @@ fun QuickMediaPreviewDialog(
                     ) {
                         HorizontalPager(
                             state = pagerState,
+                            userScrollEnabled = !isCurrentPageZoomed,
                             modifier = Modifier.fillMaxSize()
                         ) { pageIndex ->
                             val item = items[pageIndex]
+                            val isActivePage = pagerState.currentPage == pageIndex
                             PagerMediaPage(
                                 item = item,
+                                isActivePage = isActivePage,
                                 accentColor = accentColor,
+                                onZoomStateChange = { zoomed ->
+                                    if (isActivePage) {
+                                        isCurrentPageZoomed = zoomed
+                                    }
+                                },
                                 onOpenExternal = { openInSystemGallery(context, item) }
                             )
                         }
@@ -786,24 +816,181 @@ private fun GalleryGridTile(
 @Composable
 private fun PagerMediaPage(
     item: GalleryMediaItem,
+    isActivePage: Boolean,
     accentColor: Color,
+    onZoomStateChange: (Boolean) -> Unit,
     onOpenExternal: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var bitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+
+    // Interactive pinch-to-zoom (1.0x..8.0x), bounded pan, and double-tap zoom (1.0x <-> 3.0x)
+    var scale by remember(item.uri) { mutableFloatStateOf(1f) }
+    var offset by remember(item.uri) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val animatedScale = remember(item.uri) { Animatable(1f) }
+    val animatedOffsetX = remember(item.uri) { Animatable(0f) }
+    val animatedOffsetY = remember(item.uri) { Animatable(0f) }
+    var isAnimatingZoom by remember(item.uri) { mutableStateOf(false) }
+
+    fun clampOffset(candidate: Offset, targetScale: Float, size: IntSize): Offset {
+        if (targetScale <= 1.01f || size.width <= 0 || size.height <= 0) return Offset.Zero
+        val maxX = (size.width * (targetScale - 1f)) / 2f
+        val maxY = (size.height * (targetScale - 1f)) / 2f
+        return Offset(
+            x = candidate.x.coerceIn(-maxX, maxX),
+            y = candidate.y.coerceIn(-maxY, maxY)
+        )
+    }
+
+    // Reset zoom cleanly when swiping away to another page
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage && scale != 1f) {
+            scale = 1f
+            offset = Offset.Zero
+            onZoomStateChange(false)
+        }
+    }
+
+    LaunchedEffect(scale) {
+        onZoomStateChange(scale > 1.05f)
+    }
 
     LaunchedEffect(item.uri, item.isVideo) {
         bitmap = withContext(Dispatchers.IO) {
             if (item.isVideo) {
                 loadGridThumbnail(context.contentResolver, item.uri, true, targetSize = 720)
             } else {
-                loadOrientedPreviewBitmap(context.contentResolver, item.uri, maxDim = 1600)
+                loadOrientedPreviewBitmap(context.contentResolver, item.uri, maxDim = 2048, allowWidePanorama = true)
             }
         }
     }
 
+    val zoomGesturesModifier = if (!item.isVideo && bitmap != null) {
+        Modifier
+            .pointerInput(item.uri) {
+                detectTapGestures(
+                    onDoubleTap = { tapOffset ->
+                        val size = containerSize
+                        if (size.width <= 0 || size.height <= 0) return@detectTapGestures
+                        scope.launch {
+                            isAnimatingZoom = true
+                            val targetScale = if (scale > 1.5f) 1f else 3f
+                            val targetOffset = if (targetScale <= 1f) {
+                                Offset.Zero
+                            } else {
+                                val dx = tapOffset.x - size.width / 2f
+                                val dy = tapOffset.y - size.height / 2f
+                                clampOffset(
+                                    Offset(
+                                        x = -dx * (targetScale - 1f),
+                                        y = -dy * (targetScale - 1f)
+                                    ),
+                                    targetScale,
+                                    size
+                                )
+                            }
+
+                            animatedScale.snapTo(scale)
+                            animatedOffsetX.snapTo(offset.x)
+                            animatedOffsetY.snapTo(offset.y)
+
+                            val spec = spring<Float>(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                            val jobS = launch {
+                                animatedScale.animateTo(targetScale, spec) {
+                                    scale = value
+                                }
+                            }
+                            val jobX = launch {
+                                animatedOffsetX.animateTo(targetOffset.x, spec) {
+                                    offset = offset.copy(x = value)
+                                }
+                            }
+                            val jobY = launch {
+                                animatedOffsetY.animateTo(targetOffset.y, spec) {
+                                    offset = offset.copy(y = value)
+                                }
+                            }
+                            jobS.join()
+                            jobX.join()
+                            jobY.join()
+                            scale = targetScale
+                            offset = targetOffset
+                            isAnimatingZoom = false
+                        }
+                    }
+                )
+            }
+            .pointerInput(item.uri) {
+                // Multi-touch pinch + bounded pan that lets 1-finger horizontal swipes pass through to HorizontalPager when at 1.0x
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var pinchDetected = false
+                    do {
+                        val event = awaitPointerEvent()
+                        val pointerCount = event.changes.count { it.pressed }
+                        val shouldHandleTransform = pointerCount >= 2 || scale > 1.05f
+
+                        if (shouldHandleTransform && !isAnimatingZoom) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+
+                            val oldScale = scale
+                            val newScale = (oldScale * zoomChange).coerceIn(1f, 8f)
+
+                            if (pointerCount >= 2 || abs(zoomChange - 1f) > 0.005f) {
+                                pinchDetected = true
+                                val effectiveZoom = newScale / oldScale
+                                val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                                val centroidShift = if (centroid != Offset.Unspecified) {
+                                    (centroid - center) * (1f - effectiveZoom)
+                                } else {
+                                    Offset.Zero
+                                }
+                                val nextOffset = clampOffset(
+                                    offset * effectiveZoom + centroidShift + panChange,
+                                    newScale,
+                                    containerSize
+                                )
+                                scale = newScale
+                                offset = nextOffset
+                                onZoomStateChange(newScale > 1.05f)
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            } else if (oldScale > 1.05f) {
+                                val nextOffset = clampOffset(offset + panChange, oldScale, containerSize)
+                                offset = nextOffset
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (pinchDetected && scale < 1.04f) {
+                        scale = 1f
+                        offset = Offset.Zero
+                        onZoomStateChange(false)
+                    }
+                }
+            }
+    } else {
+        Modifier
+    }
+
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { containerSize = it }
+            .then(zoomGesturesModifier),
         contentAlignment = Alignment.Center
     ) {
         val bmp = bitmap
@@ -812,10 +999,39 @@ private fun PagerMediaPage(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = item.displayName,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    }
             )
         } else {
             CircularProgressIndicator(color = accentColor, modifier = Modifier.size(32.dp))
+        }
+
+        // Subtle live zoom badge while inspecting zoomed-in photo or panorama
+        androidx.compose.animation.AnimatedVisibility(
+            visible = !item.isVideo && scale > 1.05f,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp)
+        ) {
+            Text(
+                text = String.format(Locale.US, "%.1fx", scale),
+                color = Color.Black,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(accentColor.copy(alpha = 0.92f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
         }
 
         if (item.isVideo) {
@@ -962,14 +1178,21 @@ private fun loadGridThumbnail(
 private fun loadOrientedPreviewBitmap(
     resolver: ContentResolver,
     uri: Uri,
-    maxDim: Int
+    maxDim: Int,
+    allowWidePanorama: Boolean = false
 ): Bitmap? {
     return runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
 
+        val isWidePanorama = allowWidePanorama &&
+            bounds.outWidth > 0 && bounds.outHeight > 0 &&
+            bounds.outWidth > bounds.outHeight * 2
+        val effectiveMaxW = if (isWidePanorama) maxOf(maxDim, 3200) else maxDim
+        val effectiveMaxH = maxDim
+
         var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+        while (bounds.outWidth / sample > effectiveMaxW || bounds.outHeight / sample > effectiveMaxH) {
             sample *= 2
         }
 

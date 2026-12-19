@@ -46,6 +46,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
 
     var showSettings by remember { mutableStateOf(false) }
     var showMediaPreview by remember { mutableStateOf(false) }
+    var isZoomRulerExpanded by remember { mutableStateOf(false) }
     var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
@@ -106,6 +107,9 @@ fun CameraScreen(viewModel: CameraViewModel) {
                     .onSizeChanged { viewfinderSize = it }
                     .pointerInput(state.isUsingDirectCamera2Ultrawide) {
                         detectTapGestures { offset ->
+                            if (isZoomRulerExpanded) {
+                                isZoomRulerExpanded = false
+                            }
                             val point = if (state.isUsingDirectCamera2Ultrawide) {
                                 null
                             } else {
@@ -116,7 +120,11 @@ fun CameraScreen(viewModel: CameraViewModel) {
                             viewModel.triggerTapToFocus(point, nx, ny)
                         }
                     }
-                    .pointerInput(state.currentZoom, state.hardwareInfo.hasPhysicalUltrawide) {
+                    .pointerInput(
+                        state.currentZoom,
+                        state.hardwareInfo.hasPhysicalUltrawide,
+                        state.hardwareInfo.maxDigitalZoom
+                    ) {
                         detectTransformGestures { _, _, zoomChange, _ ->
                             if (zoomChange != 1f) {
                                 viewModel.setPinchZoom(state.currentZoom * zoomChange)
@@ -183,11 +191,14 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
             }
 
-            // 4. Adaptive Lens Switcher (hides 0.5x cleanly when firmware blocks secondary rear cameras), 6 Mode Tabs, Gallery & Non-Blocking Shutter
+            // 4. Adaptive Dynamic Zoom Pills & Scrollable One UI Zoom Ruler, 6 Mode Tabs, Gallery & Non-Blocking Shutter
             Box(modifier = Modifier.zIndex(9f)) {
                 ShutterAndLensBar(
                     state = state,
-                    onSelectLens = viewModel::selectLens,
+                    isZoomRulerExpanded = isZoomRulerExpanded,
+                    onZoomRulerExpandedChange = { isZoomRulerExpanded = it },
+                    onSelectZoomStop = viewModel::selectZoomStop,
+                    onZoomChange = viewModel::setZoomRatio,
                     onSelectCaptureMode = viewModel::selectCaptureMode,
                     onShutterClick = viewModel::onShutterPressed,
                     onStartBurst = viewModel::startBurstCapture,

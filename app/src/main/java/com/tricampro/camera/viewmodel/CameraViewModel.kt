@@ -30,8 +30,10 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.lifecycle.Observer
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
@@ -191,6 +193,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
+    private var observedZoomCamera: Camera? = null
+    private val zoomStateObserver = Observer<ZoomState> { zs ->
+        val hwMax = zs.maxZoomRatio
+        if (hwMax > 1.0f) {
+            _uiState.update { current ->
+                if (current.hardwareInfo.maxDigitalZoom != hwMax) {
+                    current.copy(
+                        hardwareInfo = current.hardwareInfo.copy(maxDigitalZoom = hwMax),
+                        currentZoom = current.currentZoom.coerceAtMost(hwMax)
+                    )
+                } else {
+                    current
+                }
+            }
+        }
+    }
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
@@ -444,14 +462,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (myBindGen != bindGeneration.get()) return@launch
+            detachZoomStateObserver()
             boundCamera = camera
             val hwCaps = lensManager.inspectCapabilities(provider, camera.cameraInfo)
             _uiState.update { it.copy(hardwareInfo = hwCaps) }
+
+            observedZoomCamera = camera
+            camera.cameraInfo.zoomState.observeForever(zoomStateObserver)
 
             applyZoomToCamera(camera, resolved.initialZoomRatio, _uiState.value.currentZoom)
             Camera2ProControls.applyState(camera, _uiState.value)
             syncGlUniforms()
         }
+    }
+
+    private fun detachZoomStateObserver() {
+        runCatching {
+            observedZoomCamera?.cameraInfo?.zoomState?.removeObserver(zoomStateObserver)
+        }
+        observedZoomCamera = null
     }
 
     private fun rebindIfReady() {
@@ -505,10 +534,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         FlashState.ON -> ImageCapture.FLASH_MODE_ON
     }
 
+    private fun getEffectiveMaxZoom(): Float {
+        val liveMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio
+        if (liveMax != null && liveMax > 1.0f) return liveMax
+        val capMax = _uiState.value.hardwareInfo.maxDigitalZoom
+        return if (capMax > 1.0f) capMax else 8.0f
+    }
+
     private fun applyZoomToCamera(camera: Camera, initialRatio: Float, requestedZoom: Float) {
         val zoomState = camera.cameraInfo.zoomState.value
         val minZ = zoomState?.minZoomRatio ?: 1.0f
-        val maxZ = zoomState?.maxZoomRatio ?: 8.0f
+        val maxZ = zoomState?.maxZoomRatio?.takeIf { it > 1.0f } ?: getEffectiveMaxZoom()
         val effective = if (_uiState.value.activeLens == LensOption.ULTRAWIDE) {
             initialRatio.coerceIn(minZ, maxZ)
         } else {
@@ -527,7 +563,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         // Never apply dark vignette border in iPhone 18 Pro Max mode
         val vignette = if (s.brandMode == BrandMode.IPHONE) 0f else filter.vignetteStrength
 
-        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
+        val hwMax = getEffectiveMaxZoom()
         val hybridScale = if (s.currentZoom > hwMax) (s.currentZoom / hwMax) else 1.0f
 
         glProcessor.updateRenderParams(
@@ -612,26 +648,66 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setPinchZoom(newZoom: Float) {
-        val minAllowed = if (_uiState.value.hardwareInfo.hasPhysicalUltrawide) 0.5f else 1.0f
-        val clamped = newZoom.coerceIn(minAllowed, 8.0f)
-        val matchedLens = when {
-            clamped < 0.75f && _uiState.value.hardwareInfo.hasPhysicalUltrawide -> LensOption.ULTRAWIDE
-            clamped < 1.5f -> LensOption.MAIN
-            clamped < 3.5f -> LensOption.TELE_2X
-            clamped < 6.5f -> LensOption.TELE_5X
-            else -> LensOption.TELE_8X
+    fun selectZoomStop(targetZoom: Float) {
+        if (_uiState.value.isRecording) return
+        val hasWide = _uiState.value.hardwareInfo.hasPhysicalUltrawide
+        if (targetZoom < 0.75f && !hasWide) return
+        stopBurstCapture()
+        if (_uiState.value.isPanoramaCapturing) {
+            stopPanoramaCapture(shouldSave = false)
         }
+
+        val maxZ = getEffectiveMaxZoom()
+        val clamped = if (targetZoom < 0.75f) 0.5f else targetZoom.coerceIn(1.0f, maxZ)
+        val matchedLens = matchLensForZoom(clamped, hasWide)
+        val prevLens = _uiState.value.activeLens
+        val wasDirect = _uiState.value.isUsingDirectCamera2Ultrawide
+
+        _uiState.update {
+            it.copy(
+                activeLens = matchedLens,
+                currentZoom = clamped,
+                isFrontCamera = false
+            )
+        }
+
+        val switchingPhysicalWide = (prevLens == LensOption.ULTRAWIDE) != (matchedLens == LensOption.ULTRAWIDE)
+        if (switchingPhysicalWide || (wasDirect && matchedLens != LensOption.ULTRAWIDE)) {
+            rebindIfReady()
+        } else if (!wasDirect) {
+            boundCamera?.let { applyZoomToCamera(it, clamped, clamped) }
+            syncGlUniforms()
+        }
+    }
+
+    fun setZoomRatio(newZoom: Float) {
+        val hasWide = _uiState.value.hardwareInfo.hasPhysicalUltrawide
+        val minAllowed = if (hasWide) 0.5f else 1.0f
+        val maxAllowed = getEffectiveMaxZoom()
+        val clamped = newZoom.coerceIn(minAllowed, maxAllowed)
+        val matchedLens = matchLensForZoom(clamped, hasWide)
         val prevWasWide = _uiState.value.activeLens == LensOption.ULTRAWIDE
         val nowIsWide = matchedLens == LensOption.ULTRAWIDE
 
         _uiState.update { it.copy(currentZoom = clamped, activeLens = matchedLens) }
         if (prevWasWide != nowIsWide) {
             rebindIfReady()
-        } else {
+        } else if (!_uiState.value.isUsingDirectCamera2Ultrawide) {
             boundCamera?.let { applyZoomToCamera(it, clamped, clamped) }
             syncGlUniforms()
         }
+    }
+
+    fun setPinchZoom(newZoom: Float) {
+        setZoomRatio(newZoom)
+    }
+
+    private fun matchLensForZoom(zoom: Float, hasWide: Boolean): LensOption = when {
+        zoom < 0.75f && hasWide -> LensOption.ULTRAWIDE
+        zoom < 1.5f -> LensOption.MAIN
+        zoom < 3.5f -> LensOption.TELE_2X
+        zoom < 6.5f -> LensOption.TELE_5X
+        else -> LensOption.TELE_8X
     }
 
     fun toggleFrontBackCamera() {
@@ -1849,6 +1925,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        detachZoomStateObserver()
         burstStopRequested = true
         burstJob?.cancel()
         panoramaJob?.cancel()
