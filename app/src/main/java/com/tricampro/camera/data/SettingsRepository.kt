@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.tricampro.camera.model.BrandMode
+import com.tricampro.camera.model.FrontFlashColor
 import com.tricampro.camera.model.GridMode
 import com.tricampro.camera.model.SaveFolderPreset
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +24,7 @@ data class PersistedSettings(
     val shutterSoundEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
     val frontScreenFlashEnabled: Boolean = true,
+    val frontFlashColor: FrontFlashColor = FrontFlashColor.WARM_IVORY,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
     val customTreeUri: String? = null,
     val customFolderLabel: String? = null
@@ -38,6 +40,7 @@ class SettingsRepository(private val context: Context) {
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound_enabled")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val FRONT_SCREEN_FLASH = booleanPreferencesKey("front_screen_flash_enabled")
+        val FRONT_FLASH_COLOR = stringPreferencesKey("front_flash_color")
         val SAVE_FOLDER_PATH = stringPreferencesKey("save_folder_path")
         val CUSTOM_TREE_URI = stringPreferencesKey("custom_save_tree_uri")
         val CUSTOM_FOLDER_LABEL = stringPreferencesKey("custom_save_folder_label")
@@ -52,6 +55,10 @@ class SettingsRepository(private val context: Context) {
             GridMode.entries.firstOrNull { it.name == name }
         } ?: GridMode.RULE_OF_THIRDS
 
+        val frontFlashColor = prefs[Keys.FRONT_FLASH_COLOR]?.let { name ->
+            FrontFlashColor.entries.firstOrNull { it.name == name }
+        } ?: FrontFlashColor.WARM_IVORY
+
         PersistedSettings(
             watermarkEnabled = prefs[Keys.WATERMARK_ENABLED] ?: true,
             customWatermarkText = prefs[Keys.CUSTOM_WATERMARK_TEXT].orEmpty(),
@@ -60,6 +67,7 @@ class SettingsRepository(private val context: Context) {
             shutterSoundEnabled = prefs[Keys.SHUTTER_SOUND] ?: true,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             frontScreenFlashEnabled = prefs[Keys.FRONT_SCREEN_FLASH] ?: true,
+            frontFlashColor = frontFlashColor,
             saveFolderPath = prefs[Keys.SAVE_FOLDER_PATH] ?: SaveFolderPreset.DCIM_TRICAM.relativePath,
             customTreeUri = prefs[Keys.CUSTOM_TREE_URI],
             customFolderLabel = prefs[Keys.CUSTOM_FOLDER_LABEL]
@@ -99,6 +107,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFrontScreenFlashEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.FRONT_SCREEN_FLASH] = enabled }
+    }
+
+    suspend fun setFrontFlashColor(color: FrontFlashColor) {
+        context.dataStore.edit { it[Keys.FRONT_FLASH_COLOR] = color.name }
     }
 
     suspend fun setPresetSaveFolder(relativePath: String) {

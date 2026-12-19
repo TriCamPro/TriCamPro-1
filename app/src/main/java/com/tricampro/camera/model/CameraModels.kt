@@ -77,6 +77,11 @@ enum class FlashState(val label: String) {
     ON("On")
 }
 
+enum class FrontFlashColor(val label: String, val hexLabel: String, val argbHex: Long) {
+    PURE_WHITE("Pure White", "#FFFFFF", 0xFFFFFFFFL),
+    WARM_IVORY("Warm Ivory", "#FFF8E7", 0xFFFFF8E7L)
+}
+
 enum class FastShutterOption(val label: String, val exposureTimeNs: Long) {
     SHUTTER_1_250("1/250s", 4_000_000L),
     SHUTTER_1_500("1/500s", 2_000_000L),
@@ -171,6 +176,7 @@ data class CameraUiState(
     val shutterSoundEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
     val frontScreenFlashEnabled: Boolean = true,
+    val frontFlashColor: FrontFlashColor = FrontFlashColor.WARM_IVORY,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
     val customTreeUri: String? = null,
     val customFolderLabel: String? = null,

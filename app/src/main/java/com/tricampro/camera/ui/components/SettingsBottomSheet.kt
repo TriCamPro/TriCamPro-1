@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tricampro.camera.model.CameraUiState
+import com.tricampro.camera.model.FrontFlashColor
 import com.tricampro.camera.model.GridMode
 import com.tricampro.camera.model.SaveFolderPreset
 import com.tricampro.camera.ui.theme.TriCamColors
@@ -64,6 +66,7 @@ fun SettingsBottomSheet(
     onToggleShutterSound: (Boolean) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleFrontScreenFlash: (Boolean) -> Unit,
+    onSelectFrontFlashColor: (FrontFlashColor) -> Unit,
     onSelectPresetFolder: (SaveFolderPreset) -> Unit,
     onSelectCustomFolder: (treeUriString: String, displayLabel: String) -> Unit
 ) {
@@ -372,32 +375,93 @@ fun SettingsBottomSheet(
             HorizontalDivider(color = TriCamColors.BorderHairline)
 
             // Front Screen Flash Toggle — persisted via DataStore, default ON
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = "Front Screen Flash",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TriCamColors.TextPrimary
-                    )
-                    Text(
-                        text = "Warning: Temporarily boosts screen to maximum brightness to light up selfies in the dark. Turn OFF if too bright.",
-                        fontSize = 12.sp,
-                        color = TriCamColors.TextMuted
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Front Screen Flash",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TriCamColors.TextPrimary
+                        )
+                        Text(
+                            text = "Warning: Boosts screen to maximum brightness for selfies in the dark. Turn OFF if too bright.",
+                            fontSize = 12.sp,
+                            color = TriCamColors.TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = state.frontScreenFlashEnabled,
+                        onCheckedChange = onToggleFrontScreenFlash,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.Black,
+                            checkedTrackColor = accent
+                        )
                     )
                 }
-                Switch(
-                    checked = state.frontScreenFlashEnabled,
-                    onCheckedChange = onToggleFrontScreenFlash,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.Black,
-                        checkedTrackColor = accent
-                    )
-                )
+
+                if (state.frontScreenFlashEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FrontFlashColor.entries.forEach { option ->
+                            val selected = state.frontFlashColor == option
+                            val swatchColor = Color(option.argbHex)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (selected) accent.copy(alpha = 0.16f) else TriCamColors.SurfaceElevated
+                                    )
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) accent else TriCamColors.BorderHairline,
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { onSelectFrontFlashColor(option) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(swatchColor)
+                                        .border(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) accent else Color.Black.copy(alpha = 0.35f),
+                                            shape = CircleShape
+                                        )
+                                )
+                                Column {
+                                    Text(
+                                        text = option.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) accent else TriCamColors.TextPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = option.hexLabel,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = TriCamColors.TextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Hardware Profile Summary (Galaxy A30 Exynos 7904 Camera2 diagnostics)

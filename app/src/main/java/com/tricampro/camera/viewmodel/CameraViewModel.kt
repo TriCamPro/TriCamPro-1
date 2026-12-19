@@ -67,6 +67,7 @@ import com.tricampro.camera.model.CameraUiState
 import com.tricampro.camera.model.CaptureMode
 import com.tricampro.camera.model.FastShutterOption
 import com.tricampro.camera.model.FlashState
+import com.tricampro.camera.model.FrontFlashColor
 import com.tricampro.camera.model.GalleryMediaItem
 import com.tricampro.camera.model.GridMode
 import com.tricampro.camera.model.LensOption
@@ -291,6 +292,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         shutterSoundEnabled = prefs.shutterSoundEnabled,
                         keepScreenOn = prefs.keepScreenOn,
                         frontScreenFlashEnabled = prefs.frontScreenFlashEnabled,
+                        frontFlashColor = prefs.frontFlashColor,
                         saveFolderPath = prefs.saveFolderPath,
                         customTreeUri = prefs.customTreeUri,
                         customFolderLabel = prefs.customFolderLabel
@@ -1005,6 +1007,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         viewModelScope.launch { settingsRepo.setFrontScreenFlashEnabled(enabled) }
+    }
+
+    fun setFrontFlashColor(color: FrontFlashColor) {
+        _uiState.update { it.copy(frontFlashColor = color) }
+        viewModelScope.launch { settingsRepo.setFrontFlashColor(color) }
     }
 
     fun selectPresetSaveFolder(preset: SaveFolderPreset) {

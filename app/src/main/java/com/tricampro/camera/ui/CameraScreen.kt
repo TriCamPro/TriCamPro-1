@@ -294,13 +294,13 @@ fun CameraScreen(
             }
         }
 
-        // Warm ivory screen-flash overlay is strictly restricted to the front selfie camera when enabled
+        // Front screen-flash overlay strictly restricted to front selfie camera using selected flash color
         if (shouldShowFrontScreenFlash) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(100f)
-                    .background(Color(0xFFFFF8E7))
+                    .background(Color(state.frontFlashColor.argbHex))
             )
         }
     }
@@ -315,6 +315,7 @@ fun CameraScreen(
             onToggleShutterSound = viewModel::setShutterSoundEnabled,
             onToggleKeepScreenOn = viewModel::setKeepScreenOn,
             onToggleFrontScreenFlash = viewModel::setFrontScreenFlashEnabled,
+            onSelectFrontFlashColor = viewModel::setFrontFlashColor,
             onSelectPresetFolder = viewModel::selectPresetSaveFolder,
             onSelectCustomFolder = viewModel::selectCustomSaveFolder
         )
