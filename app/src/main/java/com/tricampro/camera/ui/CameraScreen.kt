@@ -183,13 +183,15 @@ fun CameraScreen(viewModel: CameraViewModel) {
                 )
             }
 
-            // 4. Always-Enabled Lens Switcher (0.5x always clickable), Capture Mode Tabs, Gallery Thumbnail & Non-Blocking Shutter
+            // 4. Adaptive Lens Switcher (hides 0.5x cleanly when firmware blocks secondary rear cameras), 6 Mode Tabs, Gallery & Non-Blocking Shutter
             Box(modifier = Modifier.zIndex(9f)) {
                 ShutterAndLensBar(
                     state = state,
                     onSelectLens = viewModel::selectLens,
                     onSelectCaptureMode = viewModel::selectCaptureMode,
                     onShutterClick = viewModel::onShutterPressed,
+                    onStartBurst = viewModel::startBurstCapture,
+                    onStopBurst = viewModel::stopBurstCapture,
                     onSwitchCamera = viewModel::toggleFrontBackCamera,
                     onOpenThumbnail = {
                         viewModel.refreshGallery()
@@ -205,6 +207,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             state = state,
             onDismiss = { showSettings = false },
             onToggleWatermark = viewModel::setWatermarkEnabled,
+            onCustomWatermarkTextChange = viewModel::setCustomWatermarkText,
             onSelectGridMode = viewModel::setGridMode,
             onToggleShutterSound = viewModel::setShutterSoundEnabled,
             onSelectPresetFolder = viewModel::selectPresetSaveFolder,

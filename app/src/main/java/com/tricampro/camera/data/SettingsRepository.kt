@@ -17,6 +17,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class PersistedSettings(
     val watermarkEnabled: Boolean = true,
+    val customWatermarkText: String = "",
     val brandMode: BrandMode = BrandMode.IPHONE,
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
@@ -29,6 +30,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val WATERMARK_ENABLED = booleanPreferencesKey("camera_watermark_enabled")
+        val CUSTOM_WATERMARK_TEXT = stringPreferencesKey("custom_watermark_text")
         val BRAND_MODE = stringPreferencesKey("active_brand_mode")
         val GRID_MODE = stringPreferencesKey("grid_mode")
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound_enabled")
@@ -48,6 +50,7 @@ class SettingsRepository(private val context: Context) {
 
         PersistedSettings(
             watermarkEnabled = prefs[Keys.WATERMARK_ENABLED] ?: true,
+            customWatermarkText = prefs[Keys.CUSTOM_WATERMARK_TEXT].orEmpty(),
             brandMode = brand,
             gridMode = grid,
             shutterSoundEnabled = prefs[Keys.SHUTTER_SOUND] ?: true,
@@ -59,6 +62,17 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setWatermarkEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.WATERMARK_ENABLED] = enabled }
+    }
+
+    suspend fun setCustomWatermarkText(text: String) {
+        context.dataStore.edit { prefs ->
+            val sanitized = text.take(48)
+            if (sanitized.isBlank()) {
+                prefs.remove(Keys.CUSTOM_WATERMARK_TEXT)
+            } else {
+                prefs[Keys.CUSTOM_WATERMARK_TEXT] = sanitized
+            }
+        }
     }
 
     suspend fun setBrandMode(mode: BrandMode) {

@@ -18,7 +18,6 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.view.TextureView
-import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -63,7 +62,9 @@ import com.tricampro.camera.model.GridMode
 import com.tricampro.camera.model.LensOption
 import com.tricampro.camera.model.OppoShutterOption
 import com.tricampro.camera.model.SaveFolderPreset
+import com.tricampro.camera.processing.PanoramaStitcher
 import com.tricampro.camera.processing.PhotoPostProcessor
+import com.tricampro.camera.processing.PortraitBokehProcessor
 import com.tricampro.camera.processing.WatermarkMetadata
 import com.tricampro.camera.processing.WatermarkRenderer
 import kotlinx.coroutines.CoroutineScope
@@ -117,6 +118,15 @@ private sealed class PendingPhotoJob(
         sequence: Long,
         location: Location?
     ) : PendingPhotoJob(snapshot, hwMaxZoom, capturedAtMs, sequence, location)
+
+    class Panorama(
+        val rawFrames: List<ByteArray>,
+        snapshot: CameraUiState,
+        hwMaxZoom: Float,
+        capturedAtMs: Long,
+        sequence: Long,
+        location: Location?
+    ) : PendingPhotoJob(snapshot, hwMaxZoom, capturedAtMs, sequence, location)
 }
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -126,6 +136,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val lensManager = LensManager(appContext)
     private val horizonSensor = HorizonSensorManager(appContext)
     private val glProcessor = GlCameraEffectProcessor()
+    private val portraitBokehProcessor = PortraitBokehProcessor()
 
     // Dedicated fast executor solely for CameraX OnImageCapturedCallback byte extraction
     private val captureExecutor = Executors.newSingleThreadExecutor()
@@ -160,16 +171,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 showTransientBanner("0.5x Ultrawide · Camera2 ID $activeId")
             } else if (err != null) {
-                Toast.makeText(appContext, err, Toast.LENGTH_LONG).show()
+                // Firmware blocked secondary rear camera: silently revert to 1.0x and hide 0.5x pill with zero error toast
                 _uiState.update {
                     it.copy(
                         isUsingDirectCamera2Ultrawide = false,
                         directUltrawideCameraId = null,
                         activeLens = LensOption.MAIN,
-                        currentZoom = 1.0f
+                        currentZoom = 1.0f,
+                        hardwareInfo = it.hardwareInfo.copy(
+                            hasPhysicalUltrawide = false,
+                            ultrawideCameraId = null
+                        )
                     )
                 }
-                showTransientBanner(err, durationMs = 6500L)
                 rebindIfReady()
             }
         }
@@ -183,6 +197,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var activeVideoPfd: ParcelFileDescriptor? = null
     private var recordingTimerJob: Job? = null
     private var statusClearJob: Job? = null
+    private var panoramaJob: Job? = null
+    private val panoramaFrames = mutableListOf<ByteArray>()
+    private var burstJob: Job? = null
+    @Volatile
+    private var burstStopRequested = false
     private var lastSurfaceProvider: Preview.SurfaceProvider? = null
     private var lastLifecycleOwner: LifecycleOwner? = null
     private var directTextureViewRef: TextureView? = null
@@ -210,6 +229,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         watermarkEnabled = prefs.watermarkEnabled,
+                        customWatermarkText = prefs.customWatermarkText,
                         brandMode = prefs.brandMode,
                         gridMode = prefs.gridMode,
                         shutterSoundEnabled = prefs.shutterSoundEnabled,
@@ -500,10 +520,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun syncGlUniforms() {
         val s = _uiState.value
         val filter = s.activeFilter
-        // Sharp edge-to-edge frame by default: apply bokeh ONLY when Portrait Mode is explicitly selected
-        val blur = if (s.brandMode == BrandMode.IPHONE && s.captureMode == CaptureMode.PORTRAIT) {
-            ((4.0f - s.iphoneApertureFStop) / (4.0f - 1.48f)).coerceIn(0f, 1f)
-        } else 0f
+        // Real subject-aware ML Kit Gaussian bokeh runs on capture in Portrait Mode;
+        // never apply a fake radial edge/border blur vignette to the live viewfinder.
+        val blur = 0f
 
         // Never apply dark vignette border in iPhone 18 Pro Max mode
         val vignette = if (s.brandMode == BrandMode.IPHONE) 0f else filter.vignetteStrength
@@ -537,6 +556,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectCaptureMode(mode: CaptureMode) {
         if (_uiState.value.isRecording) return
+        stopBurstCapture()
+        if (_uiState.value.isPanoramaCapturing) {
+            stopPanoramaCapture(shouldSave = panoramaFrames.size >= 2)
+        }
         val prevMode = _uiState.value.captureMode
         if (mode == CaptureMode.VIDEO && _uiState.value.isUsingDirectCamera2Ultrawide) {
             _uiState.update {
@@ -563,6 +586,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectLens(lens: LensOption) {
         if (_uiState.value.isRecording) return
+        if (lens == LensOption.ULTRAWIDE && !_uiState.value.hardwareInfo.hasPhysicalUltrawide) return
+        stopBurstCapture()
+        if (_uiState.value.isPanoramaCapturing) {
+            stopPanoramaCapture(shouldSave = false)
+        }
 
         val prevLens = _uiState.value.activeLens
         val wasDirect = _uiState.value.isUsingDirectCamera2Ultrawide
@@ -608,6 +636,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleFrontBackCamera() {
         if (_uiState.value.isRecording) return
+        stopBurstCapture()
+        if (_uiState.value.isPanoramaCapturing) {
+            stopPanoramaCapture(shouldSave = false)
+        }
         _uiState.update {
             it.copy(
                 isFrontCamera = !it.isFrontCamera,
@@ -745,6 +777,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setWatermarkEnabled(enabled) }
     }
 
+    fun setCustomWatermarkText(text: String) {
+        val cleaned = text.take(48)
+        _uiState.update { it.copy(customWatermarkText = cleaned) }
+        viewModelScope.launch { settingsRepo.setCustomWatermarkText(cleaned) }
+    }
+
     fun setGridMode(gridMode: GridMode) {
         _uiState.update { it.copy(gridMode = gridMode) }
         viewModelScope.launch { settingsRepo.setGridMode(gridMode) }
@@ -787,6 +825,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.captureMode == CaptureMode.VIDEO) {
             toggleVideoRecording()
+            return
+        }
+        if (state.captureMode == CaptureMode.PANORAMA) {
+            togglePanoramaCapture()
+            return
+        }
+        if (state.captureMode == CaptureMode.BURST) {
+            if (state.isBurstCapturing) stopBurstCapture() else startBurstCapture(isHoldMode = false)
             return
         }
 
@@ -925,6 +971,258 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    private fun togglePanoramaCapture() {
+        if (_uiState.value.isPanoramaCapturing) {
+            stopPanoramaCapture(shouldSave = panoramaFrames.size >= 2)
+        } else {
+            startPanoramaCapture()
+        }
+    }
+
+    private fun startPanoramaCapture() {
+        val state = _uiState.value
+        if (state.isPanoramaCapturing) return
+        if (!state.isUsingDirectCamera2Ultrawide && imageCapture == null) return
+
+        panoramaFrames.clear()
+        val snapshotState = state
+        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
+        val maxFrames = 8
+        val stepYawDegrees = 14f
+
+        _uiState.update {
+            it.copy(
+                isPanoramaCapturing = true,
+                panoramaProgress = 0.05f,
+                panoramaFrameCount = 0,
+                statusBanner = null
+            )
+        }
+
+        horizonSensor.startPanoramaTracking()
+        val useGyro = horizonSensor.hasGyroscope
+
+        panoramaJob?.cancel()
+        panoramaJob = viewModelScope.launch {
+            try {
+                // Capture anchor frame immediately
+                val firstFrame = captureSingleRawBytes(state)
+                if (firstFrame != null) {
+                    panoramaFrames += firstFrame
+                    if (state.shutterSoundEnabled) {
+                        ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            panoramaFrameCount = panoramaFrames.size,
+                            panoramaProgress = panoramaFrames.size.toFloat() / maxFrames
+                        )
+                    }
+                }
+
+                var lastCapturedYaw = 0f
+                var elapsedSinceLastCaptureMs = 0L
+
+                while (panoramaFrames.size < maxFrames && _uiState.value.isPanoramaCapturing) {
+                    delay(90L)
+                    elapsedSinceLastCaptureMs += 90L
+
+                    val yawNow = horizonSensor.panDegrees.value
+                    val shouldCaptureByGyro = useGyro && (yawNow - lastCapturedYaw) >= stepYawDegrees
+                    val shouldCaptureByTimer = (!useGyro && elapsedSinceLastCaptureMs >= 500L) ||
+                        elapsedSinceLastCaptureMs >= 1400L
+
+                    if (shouldCaptureByGyro || shouldCaptureByTimer) {
+                        val nextBytes = captureSingleRawBytes(_uiState.value) ?: break
+                        panoramaFrames += nextBytes
+                        lastCapturedYaw = yawNow
+                        elapsedSinceLastCaptureMs = 0L
+
+                        if (state.shutterSoundEnabled) {
+                            ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
+                        }
+                        _uiState.update {
+                            it.copy(
+                                panoramaFrameCount = panoramaFrames.size,
+                                panoramaProgress = panoramaFrames.size.toFloat() / maxFrames
+                            )
+                        }
+                    }
+                }
+
+                val collected = panoramaFrames.toList()
+                panoramaFrames.clear()
+                if (collected.size >= 2) {
+                    val location = getLastKnownLocationSafe()
+                    enqueueSaveJob(
+                        PendingPhotoJob.Panorama(
+                            rawFrames = collected,
+                            snapshot = snapshotState,
+                            hwMaxZoom = hwMax,
+                            capturedAtMs = System.currentTimeMillis(),
+                            sequence = captureSequence.incrementAndGet(),
+                            location = location
+                        )
+                    )
+                    showTransientBanner("Stitching ${collected.size}-frame panorama...")
+                } else if (collected.size == 1) {
+                    val location = getLastKnownLocationSafe()
+                    enqueueSaveJob(
+                        PendingPhotoJob.Single(
+                            jpegBytes = collected.first(),
+                            snapshot = snapshotState,
+                            hwMaxZoom = hwMax,
+                            capturedAtMs = System.currentTimeMillis(),
+                            sequence = captureSequence.incrementAndGet(),
+                            location = location
+                        )
+                    )
+                }
+            } catch (e: Throwable) {
+                panoramaFrames.clear()
+                showTransientBanner("Panorama stopped: ${e.localizedMessage ?: "Retry"}")
+            } finally {
+                horizonSensor.stopPanoramaTracking()
+                _uiState.update {
+                    it.copy(
+                        isPanoramaCapturing = false,
+                        panoramaProgress = 0f,
+                        panoramaFrameCount = 0
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stopPanoramaCapture(shouldSave: Boolean) {
+        if (!_uiState.value.isPanoramaCapturing) return
+        val collected = panoramaFrames.toList()
+        panoramaFrames.clear()
+        val snapshotState = _uiState.value
+        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
+
+        panoramaJob?.cancel()
+        panoramaJob = null
+        horizonSensor.stopPanoramaTracking()
+
+        _uiState.update {
+            it.copy(
+                isPanoramaCapturing = false,
+                panoramaProgress = 0f,
+                panoramaFrameCount = 0
+            )
+        }
+
+        if (shouldSave && collected.size >= 2) {
+            val location = getLastKnownLocationSafe()
+            enqueueSaveJob(
+                PendingPhotoJob.Panorama(
+                    rawFrames = collected,
+                    snapshot = snapshotState,
+                    hwMaxZoom = hwMax,
+                    capturedAtMs = System.currentTimeMillis(),
+                    sequence = captureSequence.incrementAndGet(),
+                    location = location
+                )
+            )
+            showTransientBanner("Stitching ${collected.size}-frame panorama...")
+        } else if (shouldSave && collected.size == 1) {
+            val location = getLastKnownLocationSafe()
+            enqueueSaveJob(
+                PendingPhotoJob.Single(
+                    jpegBytes = collected.first(),
+                    snapshot = snapshotState,
+                    hwMaxZoom = hwMax,
+                    capturedAtMs = System.currentTimeMillis(),
+                    sequence = captureSequence.incrementAndGet(),
+                    location = location
+                )
+            )
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun startBurstCapture(isHoldMode: Boolean) {
+        val state = _uiState.value
+        if (state.isBurstCapturing || state.captureMode != CaptureMode.BURST) return
+        if (!state.isUsingDirectCamera2Ultrawide && imageCapture == null) return
+
+        burstStopRequested = false
+        val maxShots = state.burstMaxShots
+        val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
+
+        _uiState.update {
+            it.copy(
+                isBurstCapturing = true,
+                burstShotCount = 0,
+                statusBanner = null
+            )
+        }
+
+        burstJob?.cancel()
+        burstJob = viewModelScope.launch {
+            var count = 0
+            try {
+                while (!burstStopRequested && count < maxShots) {
+                    val shotState = _uiState.value
+                    val bytes = captureSingleRawBytes(shotState) ?: break
+                    count++
+                    _uiState.update {
+                        it.copy(
+                            burstShotCount = count,
+                            shutterFlashId = System.nanoTime()
+                        )
+                    }
+                    if (shotState.shutterSoundEnabled) {
+                        ioScope.launch { runCatching { shutterSound?.play(MediaActionSound.SHUTTER_CLICK) } }
+                    }
+                    val location = getLastKnownLocationSafe()
+                    enqueueSaveJob(
+                        PendingPhotoJob.Single(
+                            jpegBytes = bytes,
+                            snapshot = shotState,
+                            hwMaxZoom = hwMax,
+                            capturedAtMs = System.currentTimeMillis(),
+                            sequence = captureSequence.incrementAndGet(),
+                            location = location
+                        )
+                    )
+                    // ~6.5–7 fps rapid burst pacing safe for Galaxy A30 Exynos 7904
+                    if (count < maxShots && !burstStopRequested) {
+                        delay(145L)
+                    }
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        isBurstCapturing = false,
+                        burstShotCount = 0
+                    )
+                }
+                if (count > 0) {
+                    showTransientBanner("Burst saved $count shot${if (count == 1) "" else "s"}")
+                }
+            }
+        }
+    }
+
+    fun stopBurstCapture() {
+        burstStopRequested = true
+    }
+
+    private suspend fun captureSingleRawBytes(state: CameraUiState): ByteArray? {
+        return try {
+            if (state.isUsingDirectCamera2Ultrawide) {
+                captureDirectUltrawideBytes(0)
+            } else {
+                val cap = imageCapture ?: return null
+                captureJpegBytes(cap)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun enqueueSaveJob(job: PendingPhotoJob) {
         val count = pendingSavesCounter.incrementAndGet()
         _uiState.update { it.copy(pendingSavesCount = count) }
@@ -935,9 +1233,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         try {
             val state = job.snapshot
             val hybridScale = if (state.currentZoom > job.hwMaxZoom) state.currentZoom / job.hwMaxZoom else 1.0f
-            val enablePortraitBokeh = state.brandMode == BrandMode.IPHONE && state.captureMode == CaptureMode.PORTRAIT
+            val enableSubjectPortraitBokeh =
+                job !is PendingPhotoJob.Panorama &&
+                    state.brandMode == BrandMode.IPHONE &&
+                    state.captureMode == CaptureMode.PORTRAIT
 
-            val processedBitmap = withContext(Dispatchers.Default) {
+            val gradedBitmap = withContext(Dispatchers.Default) {
                 val baseBitmap = when (job) {
                     is PendingPhotoJob.Single -> PhotoPostProcessor.decodeAndOrient(
                         jpegBytes = job.jpegBytes,
@@ -948,18 +1249,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         isFrontCamera = state.isFrontCamera,
                         preserveDeepShadows = state.brandMode == BrandMode.OPPO
                     )
+                    is PendingPhotoJob.Panorama -> PanoramaStitcher.stitchHorizontal(
+                        rawFrames = job.rawFrames,
+                        isFrontCamera = state.isFrontCamera
+                    )
                 }
 
+                // Disable legacy radial edge blur so ML Kit PortraitBokehProcessor handles Portrait mode
                 PhotoPostProcessor.processBitmap(
                     source = baseBitmap,
                     filter = state.activeFilter,
                     brandMode = state.brandMode,
                     iphoneApertureFStop = state.iphoneApertureFStop,
                     focusPointNormalized = state.focusPointNormalized,
-                    hybridZoomScale = hybridScale,
-                    enablePortraitBokeh = enablePortraitBokeh,
-                    enableVignette = state.brandMode != BrandMode.IPHONE
+                    hybridZoomScale = if (job is PendingPhotoJob.Panorama) 1.0f else hybridScale,
+                    enablePortraitBokeh = false,
+                    enableVignette = state.brandMode != BrandMode.IPHONE && job !is PendingPhotoJob.Panorama
                 ).also { if (it !== baseBitmap) baseBitmap.recycle() }
+            }
+
+            // Apply real offline ML Kit Selfie Segmentation subject-aware Gaussian background bokeh
+            val processedBitmap = if (enableSubjectPortraitBokeh) {
+                portraitBokehProcessor.applySubjectBokeh(
+                    sharpBitmap = gradedBitmap,
+                    fStop = state.iphoneApertureFStop,
+                    focusNormalized = state.focusPointNormalized ?: (0.5f to 0.5f)
+                ).also { if (it !== gradedBitmap) gradedBitmap.recycle() }
+            } else {
+                gradedBitmap
             }
 
             val finalBitmap = if (state.watermarkEnabled) {
@@ -1232,7 +1549,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             apertureLabel = apertureLabel,
             shutterLabel = shutterLabel,
             isoValue = iso,
-            timestampMs = timestampMs
+            timestampMs = timestampMs,
+            customText = state.customWatermarkText.trim()
         )
     }
 
@@ -1531,6 +1849,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        burstStopRequested = true
+        burstJob?.cancel()
+        panoramaJob?.cancel()
+        portraitBokehProcessor.close()
         directUltrawide.release()
         runCatching { activeVideoPfd?.close() }
         horizonSensor.stop()

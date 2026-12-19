@@ -22,13 +22,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -55,6 +59,7 @@ fun SettingsBottomSheet(
     state: CameraUiState,
     onDismiss: () -> Unit,
     onToggleWatermark: (Boolean) -> Unit,
+    onCustomWatermarkTextChange: (String) -> Unit,
     onSelectGridMode: (GridMode) -> Unit,
     onToggleShutterSound: (Boolean) -> Unit,
     onSelectPresetFolder: (SaveFolderPreset) -> Unit,
@@ -127,6 +132,65 @@ fun SettingsBottomSheet(
                     )
                 )
             }
+
+            // Custom Watermark Signature / Text (Persisted via DataStore)
+            OutlinedTextField(
+                value = state.customWatermarkText,
+                onValueChange = { next ->
+                    if (next.length <= 48) {
+                        onCustomWatermarkTextChange(next)
+                    }
+                },
+                label = {
+                    Text(
+                        text = "Custom Watermark Signature / Text",
+                        fontSize = 12.sp
+                    )
+                },
+                placeholder = {
+                    Text(
+                        text = "Shot by [Name] (blank = default)",
+                        fontSize = 12.sp,
+                        color = TriCamColors.TextMuted
+                    )
+                },
+                supportingText = {
+                    Text(
+                        text = if (state.watermarkEnabled) {
+                            "${state.customWatermarkText.length}/48 · Appears on saved photo watermark frames"
+                        } else {
+                            "Enable Camera Watermark above to stamp saved photos"
+                        },
+                        fontSize = 10.sp,
+                        color = TriCamColors.TextMuted
+                    )
+                },
+                singleLine = true,
+                enabled = true,
+                trailingIcon = {
+                    if (state.customWatermarkText.isNotEmpty()) {
+                        IconButton(onClick = { onCustomWatermarkTextChange("") }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear custom watermark text",
+                                tint = TriCamColors.TextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = accent,
+                    unfocusedBorderColor = TriCamColors.BorderHairline,
+                    focusedLabelColor = accent,
+                    unfocusedLabelColor = TriCamColors.TextMuted,
+                    cursorColor = accent,
+                    focusedTextColor = TriCamColors.TextPrimary,
+                    unfocusedTextColor = TriCamColors.TextPrimary
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
 
             HorizontalDivider(color = TriCamColors.BorderHairline)
 
@@ -301,7 +365,7 @@ fun SettingsBottomSheet(
                         val focusTag = if (state.hardwareInfo.ultrawideIsFixedFocus) "FF" else "AF"
                         "ID ${state.hardwareInfo.ultrawideCameraId ?: "?"} ($focusTag)"
                     }
-                    else -> "Direct probe (2/50/51)"
+                    else -> "Not exposed"
                 }
                 val rearList = state.hardwareInfo.rearCameraSummary.ifBlank {
                     "ID${state.hardwareInfo.mainCameraId}"

@@ -19,7 +19,8 @@ data class WatermarkMetadata(
     val apertureLabel: String,
     val shutterLabel: String,
     val isoValue: Int,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val customText: String = ""
 )
 
 object WatermarkRenderer {
@@ -78,14 +79,18 @@ object WatermarkRenderer {
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
 
+        val custom = meta.customText.trim()
+        val iphoneTitle = if (custom.isNotEmpty()) custom else "Shot on iPhone 18 Pro Max"
+        val iphoneSub = if (custom.isNotEmpty()) "Shot on iPhone 18 Pro Max · Triple-Camera" else "Triple-Camera System"
+
         canvas.drawText(
-            "Shot on iPhone 18 Pro Max",
+            iphoneTitle,
             padX,
             centerY - footerH * 0.05f,
             titlePaint
         )
         canvas.drawText(
-            "Triple-Camera System",
+            iphoneSub,
             padX,
             centerY + footerH * 0.22f,
             subPaint
@@ -144,8 +149,12 @@ object WatermarkRenderer {
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
 
-        canvas.drawText("Samsung Galaxy S26 Ultra", textX, centerY - footerH * 0.05f, titlePaint)
-        canvas.drawText("200MP Pro Grade Camera", textX, centerY + footerH * 0.22f, subPaint)
+        val custom = meta.customText.trim()
+        val galaxyTitle = if (custom.isNotEmpty()) custom else "Samsung Galaxy S26 Ultra"
+        val galaxySub = if (custom.isNotEmpty()) "Galaxy S26 Ultra · 200MP Pro Grade" else "200MP Pro Grade Camera"
+
+        canvas.drawText(galaxyTitle, textX, centerY - footerH * 0.05f, titlePaint)
+        canvas.drawText(galaxySub, textX, centerY + footerH * 0.22f, subPaint)
 
         val specPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E2E8F0")
@@ -215,8 +224,12 @@ object WatermarkRenderer {
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
 
-        canvas.drawText("OPPO Find X10 Pro Max", textX, centerY - footerH * 0.05f, titlePaint)
-        canvas.drawText("Co-Engineered with Hasselblad", textX, centerY + footerH * 0.22f, subPaint)
+        val custom = meta.customText.trim()
+        val oppoTitle = if (custom.isNotEmpty()) custom else "OPPO Find X10 Pro Max"
+        val oppoSub = if (custom.isNotEmpty()) "OPPO Find X10 Pro Max | Hasselblad" else "Co-Engineered with Hasselblad"
+
+        canvas.drawText(oppoTitle, textX, centerY - footerH * 0.05f, titlePaint)
+        canvas.drawText(oppoSub, textX, centerY + footerH * 0.22f, subPaint)
 
         val specPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#1F2937")

@@ -33,7 +33,9 @@ enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"),
     NIGHT("NIGHT"),
-    VIDEO("VIDEO")
+    VIDEO("VIDEO"),
+    PANORAMA("PANO"),
+    BURST("BURST")
 }
 
 enum class SaveFolderPreset(val label: String, val relativePath: String) {
@@ -152,12 +154,19 @@ data class CameraUiState(
     val recordingElapsedSec: Int = 0,
     val isNightCapturing: Boolean = false,
     val nightFusionProgress: Float = 0f,
+    val isPanoramaCapturing: Boolean = false,
+    val panoramaProgress: Float = 0f,
+    val panoramaFrameCount: Int = 0,
+    val isBurstCapturing: Boolean = false,
+    val burstShotCount: Int = 0,
+    val burstMaxShots: Int = 20,
     val pendingSavesCount: Int = 0,
     val shutterFlashId: Long = 0L,
     val statusBanner: String? = null,
 
     // Persisted settings
     val watermarkEnabled: Boolean = true,
+    val customWatermarkText: String = "",
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,

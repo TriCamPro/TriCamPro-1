@@ -13,6 +13,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -67,6 +71,8 @@ fun ShutterAndLensBar(
     onSelectLens: (LensOption) -> Unit,
     onSelectCaptureMode: (CaptureMode) -> Unit,
     onShutterClick: () -> Unit,
+    onStartBurst: (isHoldMode: Boolean) -> Unit,
+    onStopBurst: () -> Unit,
     onSwitchCamera: () -> Unit,
     onOpenThumbnail: () -> Unit
 ) {
@@ -81,8 +87,15 @@ fun ShutterAndLensBar(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Lens & Zoom Selector Row (0.5x physical ultrawide disabled gracefully if absent on device)
+        // Lens & Zoom Selector Row (cleanly hides 0.5x when firmware does not expose a second rear lens)
         if (!state.isFrontCamera) {
+            val visibleLenses = remember(state.hardwareInfo.hasPhysicalUltrawide) {
+                if (state.hardwareInfo.hasPhysicalUltrawide) {
+                    LensOption.entries
+                } else {
+                    LensOption.entries.filter { it != LensOption.ULTRAWIDE }
+                }
+            }
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
@@ -91,8 +104,7 @@ fun ShutterAndLensBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LensOption.entries.forEach { lens ->
-                    // Always keep 0.5x enabled and clickable (falls back directly to Camera2 ID "2"/"50"/"51" on Galaxy A30)
+                visibleLenses.forEach { lens ->
                     val active = state.activeLens == lens
                     val label = if (active && state.currentZoom != lens.zoomRatio && lens != LensOption.ULTRAWIDE) {
                         String.format(Locale.US, "%.1fx", state.currentZoom)
@@ -119,9 +131,13 @@ fun ShutterAndLensBar(
             }
         }
 
-        // Capture Mode Selector (PHOTO / PORTRAIT / NIGHT / VIDEO)
+        // Capture Mode Selector (PHOTO / PORTRAIT / NIGHT / VIDEO / PANO / BURST)
         Row(
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically
         ) {
             CaptureMode.entries.forEach { mode ->
@@ -136,6 +152,7 @@ fun ShutterAndLensBar(
                     fontSize = 11.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     letterSpacing = 0.6.sp,
+                    maxLines = 1,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { onSelectCaptureMode(mode) }
@@ -165,7 +182,13 @@ fun ShutterAndLensBar(
                 isRecording = state.isRecording,
                 isNightCapturing = state.isNightCapturing,
                 nightProgress = state.nightFusionProgress,
-                onClick = onShutterClick
+                isPanoramaCapturing = state.isPanoramaCapturing,
+                isBurstCapturing = state.isBurstCapturing,
+                burstShotCount = state.burstShotCount,
+                burstMaxShots = state.burstMaxShots,
+                onClick = onShutterClick,
+                onStartBurst = onStartBurst,
+                onStopBurst = onStopBurst
             )
 
             IconButton(
@@ -192,7 +215,13 @@ private fun BrandShutterButton(
     isRecording: Boolean,
     isNightCapturing: Boolean,
     nightProgress: Float,
-    onClick: () -> Unit
+    isPanoramaCapturing: Boolean,
+    isBurstCapturing: Boolean,
+    burstShotCount: Int,
+    burstMaxShots: Int,
+    onClick: () -> Unit,
+    onStartBurst: (isHoldMode: Boolean) -> Unit,
+    onStopBurst: () -> Unit
 ) {
     val ringColor = when (brandMode) {
         BrandMode.IPHONE -> Color.White
@@ -208,10 +237,38 @@ private fun BrandShutterButton(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.88f else 1f,
+        targetValue = if (pressed || isBurstCapturing) 0.90f else 1f,
         animationSpec = tween(durationMillis = 80),
         label = "shutterScale"
     )
+
+    val gestureModifier = if (captureMode == CaptureMode.BURST) {
+        Modifier.pointerInput(isBurstCapturing) {
+            detectTapGestures(
+                onPress = {
+                    val downTimeMs = System.currentTimeMillis()
+                    if (isBurstCapturing) {
+                        tryAwaitRelease()
+                        onStopBurst()
+                    } else {
+                        onStartBurst(true)
+                        val released = tryAwaitRelease()
+                        val heldMs = System.currentTimeMillis() - downTimeMs
+                        // Holding stops immediately on release; a quick tap (< 260ms) continues auto-burst up to 20 frames
+                        if (!released || heldMs >= 260L) {
+                            onStopBurst()
+                        }
+                    }
+                }
+            )
+        }
+    } else {
+        Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = onClick
+        )
+    }
 
     // Shutter is NEVER blocked while saving photos in the background queue (zero-latency burst capture)
     Box(
@@ -219,36 +276,81 @@ private fun BrandShutterButton(
             .size(74.dp)
             .clip(CircleShape)
             .border(3.dp, ringColor, CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
-            ),
+            .then(gestureModifier),
         contentAlignment = Alignment.Center
     ) {
-        if (captureMode == CaptureMode.NIGHT && isNightCapturing) {
-            CircularProgressIndicator(
-                progress = { nightProgress.coerceIn(0.15f, 1f) },
-                color = ringColor,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(56.dp)
-            )
-        } else if (isRecording) {
-            Box(
-                modifier = Modifier
-                    .scale(scale)
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(TriCamColors.RecordRed)
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .scale(scale)
-                    .size(58.dp)
-                    .clip(CircleShape)
-                    .background(innerColor)
-            )
+        when {
+            captureMode == CaptureMode.NIGHT && isNightCapturing -> {
+                CircularProgressIndicator(
+                    progress = { nightProgress.coerceIn(0.15f, 1f) },
+                    color = ringColor,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(56.dp)
+                )
+            }
+            captureMode == CaptureMode.BURST && isBurstCapturing -> {
+                Box(
+                    modifier = Modifier
+                        .scale(scale)
+                        .size(58.dp)
+                        .clip(CircleShape)
+                        .background(innerColor),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$burstShotCount/$burstMaxShots",
+                        color = Color.Black,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+            captureMode == CaptureMode.PANORAMA && isPanoramaCapturing -> {
+                Box(
+                    modifier = Modifier
+                        .scale(scale)
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(ringColor)
+                )
+            }
+            isRecording -> {
+                Box(
+                    modifier = Modifier
+                        .scale(scale)
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(TriCamColors.RecordRed)
+                )
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .scale(scale)
+                        .size(58.dp)
+                        .clip(CircleShape)
+                        .background(innerColor),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (captureMode == CaptureMode.BURST) {
+                        Text(
+                            text = "BURST",
+                            color = Color.Black,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.5.sp
+                        )
+                    } else if (captureMode == CaptureMode.PANORAMA) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .border(2.dp, Color.Black, RoundedCornerShape(4.dp))
+                        )
+                    }
+                }
+            }
         }
     }
 }

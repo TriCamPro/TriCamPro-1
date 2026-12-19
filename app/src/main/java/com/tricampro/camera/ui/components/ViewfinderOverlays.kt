@@ -6,12 +6,19 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -135,11 +142,99 @@ fun ViewfinderOverlays(
             )
         }
 
-        // 5. Night Mode / Background Save Queue Status Pill
+        // 4.5. Panorama Horizontal Guide Line & Alignment Arrow
+        if (state.captureMode == CaptureMode.PANORAMA) {
+            val accent = Color(state.brandMode.accentHex)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .height(64.dp)
+                    .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(8.dp))
+                    .border(
+                        width = 1.dp,
+                        color = if (state.isPanoramaCapturing) accent.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.35f),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val midY = size.height / 2f
+                    // Horizontal center alignment line
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.45f),
+                        start = Offset(12.dp.toPx(), midY),
+                        end = Offset(size.width - 12.dp.toPx(), midY),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                    // Completed progress line
+                    if (state.isPanoramaCapturing && state.panoramaProgress > 0f) {
+                        val endX = 12.dp.toPx() + (size.width - 24.dp.toPx()) * state.panoramaProgress.coerceIn(0f, 1f)
+                        drawLine(
+                            color = accent,
+                            start = Offset(12.dp.toPx(), midY),
+                            end = Offset(endX, midY),
+                            strokeWidth = 3.dp.toPx()
+                        )
+                    }
+                    // Center alignment tick
+                    drawLine(
+                        color = accent,
+                        start = Offset(size.width / 2f, midY - 10.dp.toPx()),
+                        end = Offset(size.width / 2f, midY + 10.dp.toPx()),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                }
+
+                // Moving directional arrow guiding left-to-right panning
+                val density = LocalDensity.current
+                val horizontalMarginPx = with(density) { 48.dp.toPx() }
+                val arrowSizePx = with(density) { 28.dp.toPx() }
+                val sideInsetPx = with(density) { 12.dp.toPx() }
+                val usableTrackPx = (viewportSize.width - horizontalMarginPx - arrowSizePx - sideInsetPx * 2f).coerceAtLeast(100f)
+                val arrowFraction = if (state.isPanoramaCapturing) state.panoramaProgress.coerceIn(0f, 1f) else 0.08f
+                val arrowOffsetPx = (sideInsetPx + usableTrackPx * arrowFraction).roundToInt()
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = "Pan right",
+                    tint = accent,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .offset { IntOffset(arrowOffsetPx, 0) }
+                        .size(28.dp)
+                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(50))
+                        .padding(4.dp)
+                )
+
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (state.isPanoramaCapturing) {
+                            "PAN RIGHT · ${state.panoramaFrameCount} frames"
+                        } else {
+                            "TAP SHUTTER & PAN RIGHT"
+                        },
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // 5. Night Mode / Burst Counter / Portrait / Background Save Queue Status Pill
         AnimatedVisibility(
             visible = state.statusBanner != null ||
+                state.isBurstCapturing ||
                 (state.captureMode == CaptureMode.NIGHT && state.isNightCapturing) ||
-                state.pendingSavesCount > 0,
+                state.pendingSavesCount > 0 ||
+                (state.brandMode == BrandMode.IPHONE && state.captureMode == CaptureMode.PORTRAIT),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -147,24 +242,33 @@ fun ViewfinderOverlays(
                 .padding(top = 12.dp, start = 16.dp, end = 16.dp)
         ) {
             val label = when {
+                state.isBurstCapturing ->
+                    "BURST ${state.burstShotCount} / ${state.burstMaxShots}"
                 state.captureMode == CaptureMode.NIGHT && state.isNightCapturing ->
                     "Night Fusion ${(state.nightFusionProgress * 100).roundToInt()}%"
                 state.pendingSavesCount > 1 ->
                     "Saving ${state.pendingSavesCount} photos..."
                 state.pendingSavesCount == 1 && state.statusBanner == null ->
                     "Saving photo..."
-                else -> state.statusBanner.orEmpty()
+                state.statusBanner != null ->
+                    state.statusBanner
+                else ->
+                    "PORTRAIT · SUBJECT BOKEH"
             }
             Text(
                 text = label,
-                color = Color.White,
+                color = if (state.isBurstCapturing) Color(state.brandMode.accentHex) else Color.White,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 4,
                 modifier = Modifier
                     .background(Color.Black.copy(alpha = 0.80f), RoundedCornerShape(8.dp))
-                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
+                    .border(
+                        1.dp,
+                        if (state.isBurstCapturing) Color(state.brandMode.accentHex).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f),
+                        RoundedCornerShape(8.dp)
+                    )
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             )
         }
