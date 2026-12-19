@@ -40,15 +40,43 @@ import com.tricampro.camera.ui.theme.TriCamColors
 import com.tricampro.camera.viewmodel.CameraViewModel
 
 @Composable
-fun CameraScreen(viewModel: CameraViewModel) {
+fun CameraScreen(
+    viewModel: CameraViewModel,
+    onViewfinderActiveChange: (Boolean) -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val hostView = androidx.compose.ui.platform.LocalView.current
 
     var showSettings by remember { mutableStateOf(false) }
     var showMediaPreview by remember { mutableStateOf(false) }
     var isZoomRulerExpanded by remember { mutableStateOf(false) }
     var viewfinderSize by remember { mutableStateOf(IntSize(1, 1)) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+    // Apply persisted "Keep Screen Awake" setting dynamically while on the camera screen
+    DisposableEffect(hostView, state.keepScreenOn) {
+        hostView.keepScreenOn = state.keepScreenOn
+        val window = (hostView.context as? android.app.Activity)?.window
+        if (state.keepScreenOn) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            hostView.keepScreenOn = false
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Track whether the live camera viewfinder is active (no Settings or Gallery modal open) for hardware volume shutter
+    val isLiveViewfinderActive = !showSettings && !showMediaPreview
+    DisposableEffect(isLiveViewfinderActive) {
+        onViewfinderActiveChange(isLiveViewfinderActive)
+        onDispose {
+            onViewfinderActiveChange(false)
+        }
+    }
 
     // Ensure direct Camera2 ultrawide session is cleanly paused/resumed with app lifecycle
     DisposableEffect(lifecycleOwner) {
@@ -221,6 +249,7 @@ fun CameraScreen(viewModel: CameraViewModel) {
             onCustomWatermarkTextChange = viewModel::setCustomWatermarkText,
             onSelectGridMode = viewModel::setGridMode,
             onToggleShutterSound = viewModel::setShutterSoundEnabled,
+            onToggleKeepScreenOn = viewModel::setKeepScreenOn,
             onSelectPresetFolder = viewModel::selectPresetSaveFolder,
             onSelectCustomFolder = viewModel::selectCustomSaveFolder
         )

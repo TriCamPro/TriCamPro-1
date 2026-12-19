@@ -36,6 +36,8 @@ import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.lifecycle.Observer
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
@@ -105,6 +107,15 @@ private sealed class PendingPhotoJob(
     val location: Location?
 ) {
     class Single(
+        val jpegBytes: ByteArray,
+        snapshot: CameraUiState,
+        hwMaxZoom: Float,
+        capturedAtMs: Long,
+        sequence: Long,
+        location: Location?
+    ) : PendingPhotoJob(snapshot, hwMaxZoom, capturedAtMs, sequence, location)
+
+    class NightEnhance(
         val jpegBytes: ByteArray,
         snapshot: CameraUiState,
         hwMaxZoom: Float,
@@ -201,6 +212,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private var cameraProvider: ProcessCameraProvider? = null
+    private var extensionsManager: ExtensionsManager? = null
+    @Volatile
+    private var isHardwareNightExtensionActive: Boolean = false
+    private val nightExtensionSupportCache = mutableMapOf<String, Boolean>()
     private var boundCamera: Camera? = null
     private var observedZoomCamera: Camera? = null
     private val zoomStateObserver = Observer<ZoomState> { zs ->
@@ -258,6 +273,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         brandMode = prefs.brandMode,
                         gridMode = prefs.gridMode,
                         shutterSoundEnabled = prefs.shutterSoundEnabled,
+                        keepScreenOn = prefs.keepScreenOn,
                         saveFolderPath = prefs.saveFolderPath,
                         customTreeUri = prefs.customTreeUri,
                         customFolderLabel = prefs.customFolderLabel
@@ -423,11 +439,49 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 addEffect(glEffect)
             }.build()
 
+            // Detect factory hardware Night Mode (ExtensionMode.NIGHT) on newer devices (Pixel, Galaxy S, Xiaomi)
+            val isNightCaptureMode = state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.NIGHT_PLUS
+            val extCacheKey = "${state.isFrontCamera}_${state.activeLens.name}"
+            val hardwareNightSelector = if (isNightCaptureMode) {
+                val extMgr = extensionsManager ?: runCatching {
+                    ExtensionsManager.getInstanceAsync(appContext, provider).await()
+                }.getOrNull()?.also { extensionsManager = it }
+
+                val available = extMgr != null && runCatching {
+                    extMgr.isExtensionAvailable(resolved.selector, ExtensionMode.NIGHT)
+                }.getOrDefault(false)
+                nightExtensionSupportCache[extCacheKey] = available
+
+                if (available && extMgr != null) {
+                    runCatching {
+                        extMgr.getExtensionEnabledCameraSelector(resolved.selector, ExtensionMode.NIGHT)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            var usedHardwareNight = false
             val camera = try {
                 provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, resolved.selector, groupWithEffect)
+                if (hardwareNightSelector != null) {
+                    val boundExt = try {
+                        provider.bindToLifecycle(lifecycleOwner, hardwareNightSelector, groupWithEffect)
+                    } catch (_: Throwable) {
+                        // Many OEM Night Sight extensions disallow CameraEffect; retry cleanly without GL effect
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, hardwareNightSelector, useCaseGroupBuilder.build())
+                    }
+                    usedHardwareNight = true
+                    boundExt
+                } else {
+                    provider.bindToLifecycle(lifecycleOwner, resolved.selector, groupWithEffect)
+                }
             } catch (_: Throwable) {
-                // Retry without GL effect first (OEM HAL compatibility)
+                // Retry standard selector without GL effect first (OEM HAL compatibility)
+                usedHardwareNight = false
                 try {
                     provider.unbindAll()
                     provider.bindToLifecycle(lifecycleOwner, resolved.selector, useCaseGroupBuilder.build())
@@ -469,6 +523,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (myBindGen != bindGeneration.get()) return@launch
+            isHardwareNightExtensionActive = usedHardwareNight
             detachZoomStateObserver()
             boundCamera = camera
             val hwCaps = lensManager.inspectCapabilities(provider, camera.cameraInfo)
@@ -478,7 +533,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             camera.cameraInfo.zoomState.observeForever(zoomStateObserver)
 
             applyZoomToCamera(camera, resolved.initialZoomRatio, _uiState.value.currentZoom)
-            Camera2ProControls.applyState(camera, _uiState.value)
+            if (!usedHardwareNight) {
+                Camera2ProControls.applyState(camera, _uiState.value)
+            }
             syncGlUniforms()
         }
     }
@@ -614,12 +671,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         _uiState.update { it.copy(captureMode = mode) }
-        val needsRebind = (prevMode == CaptureMode.VIDEO) != (mode == CaptureMode.VIDEO)
+        val wasNight = prevMode == CaptureMode.NIGHT || prevMode == CaptureMode.NIGHT_PLUS
+        val nowNight = mode == CaptureMode.NIGHT || mode == CaptureMode.NIGHT_PLUS
+        val extCacheKey = "${_uiState.value.isFrontCamera}_${_uiState.value.activeLens.name}"
+        val needsNightExtensionRebind = (wasNight != nowNight) &&
+            (isHardwareNightExtensionActive || nightExtensionSupportCache[extCacheKey] != false)
+        val needsRebind = (prevMode == CaptureMode.VIDEO) != (mode == CaptureMode.VIDEO) || needsNightExtensionRebind
         if (needsRebind) {
             rebindIfReady()
         } else {
-            boundCamera?.let { cam ->
-                viewModelScope.launch { Camera2ProControls.applyState(cam, _uiState.value) }
+            if (!isHardwareNightExtensionActive) {
+                boundCamera?.let { cam ->
+                    viewModelScope.launch { Camera2ProControls.applyState(cam, _uiState.value) }
+                }
             }
             syncGlUniforms()
         }
@@ -865,6 +929,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setShutterSoundEnabled(enabled) }
     }
 
+    fun setKeepScreenOn(enabled: Boolean) {
+        _uiState.update { it.copy(keepScreenOn = enabled) }
+        viewModelScope.launch { settingsRepo.setKeepScreenOn(enabled) }
+    }
+
     fun selectPresetSaveFolder(preset: SaveFolderPreset) {
         _uiState.update {
             it.copy(
@@ -912,20 +981,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val seq = captureSequence.incrementAndGet()
 
             if (state.captureMode == CaptureMode.NIGHT) {
-                if (state.isNightCapturing) return
-                _uiState.update { it.copy(isNightCapturing = true, nightFusionProgress = 0f, statusBanner = null) }
-                viewModelScope.launch {
-                    try {
-                        val evs = listOf(-2, 0, if (state.brandMode == BrandMode.OPPO) 1 else 2)
-                        val frames = mutableListOf<ByteArray>()
-                        for ((idx, ev) in evs.withIndex()) {
-                            _uiState.update { it.copy(nightFusionProgress = (idx + 0.5f) / evs.size) }
-                            frames += captureDirectUltrawideBytes(ev)
-                        }
+                directUltrawide.captureJpeg(exposureCompensationSteps = 0) { result ->
+                    result.onSuccess { bytes ->
                         val location = getLastKnownLocationSafe()
                         enqueueSaveJob(
-                            PendingPhotoJob.NightFusion(
-                                bracketFrames = frames,
+                            PendingPhotoJob.NightEnhance(
+                                jpegBytes = bytes,
                                 snapshot = state,
                                 hwMaxZoom = 1.0f,
                                 capturedAtMs = capturedAtMs,
@@ -933,10 +994,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 location = location
                             )
                         )
-                    } catch (e: Throwable) {
-                        showTransientBanner("Ultrawide night capture failed: ${e.localizedMessage ?: "Busy"}")
-                    } finally {
-                        _uiState.update { it.copy(isNightCapturing = false, nightFusionProgress = 0f) }
+                    }.onFailure { err ->
+                        viewModelScope.launch {
+                            showTransientBanner("Ultrawide night failed: ${err.localizedMessage ?: "Busy"}")
+                        }
                     }
                 }
                 return
@@ -958,17 +1019,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     try {
-                        val evs = listOf(-2, 0, 2, 2)
+                        // Standard auto-exposure 4-frame capture with zero EV compensation changes
                         val frames = mutableListOf<ByteArray>()
-                        for ((idx, ev) in evs.withIndex()) {
-                            frames += captureDirectUltrawideBytes(ev)
-                            val checkpoint = (idx + 1f) / evs.size
+                        for (idx in 0 until 4) {
+                            frames += captureDirectUltrawideBytes(0)
+                            val checkpoint = (idx + 1f) / 4f
                             _uiState.update { cur ->
                                 cur.copy(nightPlusProgress = maxOf(cur.nightPlusProgress, checkpoint))
                             }
                         }
                         progressJob.cancel()
-                        // Immediately unlock shutter once all 4 bracketed frames are in memory
                         _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
                         val location = getLastKnownLocationSafe()
                         enqueueSaveJob(
@@ -1023,33 +1083,95 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val seq = captureSequence.incrementAndGet()
 
         if (state.captureMode == CaptureMode.NIGHT) {
-            if (state.isNightCapturing) return
-            _uiState.update { it.copy(isNightCapturing = true, nightFusionProgress = 0f, statusBanner = null) }
-            viewModelScope.launch {
-                try {
-                    val frames = captureNightBracketBytes(capture, state)
-                    val location = getLastKnownLocationSafe()
-                    enqueueSaveJob(
-                        PendingPhotoJob.NightFusion(
-                            bracketFrames = frames,
-                            snapshot = state,
-                            hwMaxZoom = hwMax,
-                            capturedAtMs = capturedAtMs,
-                            sequence = seq,
-                            location = location
-                        )
-                    )
-                } catch (e: Throwable) {
-                    showTransientBanner("Night capture failed: ${e.localizedMessage ?: "Busy"}")
-                } finally {
-                    _uiState.update { it.copy(isNightCapturing = false, nightFusionProgress = 0f) }
+            val useHardwareNight = isHardwareNightExtensionActive
+            // Standard single-frame AE capture (or native hardware ExtensionMode.NIGHT when supported)
+            capture.takePicture(
+                captureExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val bytes = try {
+                            val buffer = image.planes[0].buffer
+                            ByteArray(buffer.remaining()).also { buffer.get(it) }
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            image.close()
+                        }
+                        if (bytes != null) {
+                            val location = getLastKnownLocationSafe()
+                            val job = if (useHardwareNight) {
+                                PendingPhotoJob.Single(
+                                    jpegBytes = bytes,
+                                    snapshot = state,
+                                    hwMaxZoom = hwMax,
+                                    capturedAtMs = capturedAtMs,
+                                    sequence = seq,
+                                    location = location
+                                )
+                            } else {
+                                PendingPhotoJob.NightEnhance(
+                                    jpegBytes = bytes,
+                                    snapshot = state,
+                                    hwMaxZoom = hwMax,
+                                    capturedAtMs = capturedAtMs,
+                                    sequence = seq,
+                                    location = location
+                                )
+                            }
+                            enqueueSaveJob(job)
+                        } else {
+                            showTransientBanner("Night capture buffer error")
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        showTransientBanner("Night capture failed: ${exception.localizedMessage ?: "Busy"}")
+                    }
                 }
-            }
+            )
             return
         }
 
         if (state.captureMode == CaptureMode.NIGHT_PLUS) {
             if (state.isNightPlusCapturing) return
+            if (isHardwareNightExtensionActive) {
+                // Delegate directly to the device's factory hardware Night Sight pipeline
+                _uiState.update { it.copy(isNightPlusCapturing = true, nightPlusProgress = 0.12f, statusBanner = null) }
+                viewModelScope.launch {
+                    val progressJob = launch {
+                        val startedAt = System.currentTimeMillis()
+                        while (_uiState.value.isNightPlusCapturing) {
+                            val elapsed = (System.currentTimeMillis() - startedAt).toFloat()
+                            val smooth = (0.12f + elapsed / 2200f).coerceIn(0.12f, 0.92f)
+                            _uiState.update { cur ->
+                                if (smooth > cur.nightPlusProgress) cur.copy(nightPlusProgress = smooth) else cur
+                            }
+                            delay(35L)
+                        }
+                    }
+                    try {
+                        val bytes = captureJpegBytes(capture)
+                        progressJob.cancel()
+                        _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                        val location = getLastKnownLocationSafe()
+                        enqueueSaveJob(
+                            PendingPhotoJob.Single(
+                                jpegBytes = bytes,
+                                snapshot = state,
+                                hwMaxZoom = hwMax,
+                                capturedAtMs = capturedAtMs,
+                                sequence = seq,
+                                location = location
+                            )
+                        )
+                    } catch (e: Throwable) {
+                        progressJob.cancel()
+                        _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                        showTransientBanner("Night+ capture failed: ${e.localizedMessage ?: "Busy"}")
+                    }
+                }
+                return
+            }
             _uiState.update { it.copy(isNightPlusCapturing = true, nightPlusProgress = 0.04f, statusBanner = null) }
             viewModelScope.launch {
                 val progressJob = launch {
@@ -1246,6 +1368,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         jpegBytes = job.jpegBytes,
                         isFrontCamera = state.isFrontCamera
                     )
+                    is PendingPhotoJob.NightEnhance -> PhotoPostProcessor.enhanceSingleNightFrame(
+                        jpegBytes = job.jpegBytes,
+                        isFrontCamera = state.isFrontCamera,
+                        brandMode = state.brandMode
+                    )
                     is PendingPhotoJob.NightFusion -> PhotoPostProcessor.fuseNightFrames(
                         frames = job.bracketFrames,
                         isFrontCamera = state.isFrontCamera,
@@ -1334,80 +1461,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun captureNightBracketBytes(capture: ImageCapture, state: CameraUiState): List<ByteArray> {
-        val cam = boundCamera
-        val expState = cam?.cameraInfo?.exposureState
-        val originalEv = expState?.exposureCompensationIndex ?: 0
-        val range = expState?.exposureCompensationRange
-
-        val brackets = if (cam != null && expState?.isExposureCompensationSupported == true && range != null) {
-            listOf(
-                (-2).coerceIn(range.lower, range.upper),
-                0.coerceIn(range.lower, range.upper),
-                (if (state.brandMode == BrandMode.OPPO) 1 else 2).coerceIn(range.lower, range.upper)
-            )
-        } else {
-            listOf(0, 0, 0)
-        }
-
-        val frames = mutableListOf<ByteArray>()
-        try {
-            for ((index, evIdx) in brackets.withIndex()) {
-                _uiState.update { it.copy(nightFusionProgress = (index + 0.5f) / brackets.size) }
-                if (cam != null && expState?.isExposureCompensationSupported == true) {
-                    runCatching { cam.cameraControl.setExposureCompensationIndex(evIdx).await() }
-                    delay(120)
-                }
-                frames += captureJpegBytes(capture)
-            }
-        } finally {
-            if (cam != null && expState?.isExposureCompensationSupported == true) {
-                runCatching { cam.cameraControl.setExposureCompensationIndex(originalEv).await() }
-            }
-        }
-        return frames
-    }
-
     /**
-     * Night+ 4-frame exposure bracket capture (-2, 0, +2, +2 EV) tuned for ~1.5s total capture
-     * with smooth circular progress checkpoints and guaranteed EV restore before shutter unlock.
+     * Night+ 4-frame standard auto-exposure capture (zero exposure-index overrides)
+     * so Samsung Exynos 7904 always returns bright, properly exposed frames for Long stacking.
      */
     private suspend fun captureNightPlusBracketBytes(capture: ImageCapture): List<ByteArray> {
-        val cam = boundCamera
-        val expState = cam?.cameraInfo?.exposureState
-        val originalEv = expState?.exposureCompensationIndex ?: 0
-        val range = expState?.exposureCompensationRange
-
-        val brackets = if (cam != null && expState?.isExposureCompensationSupported == true && range != null) {
-            listOf(
-                (-2).coerceIn(range.lower, range.upper),
-                0.coerceIn(range.lower, range.upper),
-                2.coerceIn(range.lower, range.upper),
-                2.coerceIn(range.lower, range.upper)
-            )
-        } else {
-            listOf(0, 0, 0, 0)
-        }
-
+        val totalFrames = 4
         val frames = mutableListOf<ByteArray>()
-        try {
-            var lastEv = originalEv
-            for ((index, evIdx) in brackets.withIndex()) {
-                if (cam != null && expState?.isExposureCompensationSupported == true && evIdx != lastEv) {
-                    runCatching { cam.cameraControl.setExposureCompensationIndex(evIdx).await() }
-                    lastEv = evIdx
-                    // Short settle delay so the sensor applies the new exposure bracket rapidly (~1.5s total)
-                    delay(105L)
-                }
-                frames += captureJpegBytes(capture)
-                val checkpoint = (index + 1f) / brackets.size
-                _uiState.update { cur ->
-                    cur.copy(nightPlusProgress = maxOf(cur.nightPlusProgress, checkpoint))
-                }
+        for (index in 0 until totalFrames) {
+            frames += captureJpegBytes(capture)
+            val checkpoint = (index + 1f) / totalFrames
+            _uiState.update { cur ->
+                cur.copy(nightPlusProgress = maxOf(cur.nightPlusProgress, checkpoint))
             }
-        } finally {
-            if (cam != null && expState?.isExposureCompensationSupported == true) {
-                runCatching { cam.cameraControl.setExposureCompensationIndex(originalEv).await() }
+            if (index < totalFrames - 1) {
+                delay(40L)
             }
         }
         return frames

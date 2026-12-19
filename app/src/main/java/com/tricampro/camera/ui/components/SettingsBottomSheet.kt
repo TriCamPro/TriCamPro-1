@@ -62,6 +62,7 @@ fun SettingsBottomSheet(
     onCustomWatermarkTextChange: (String) -> Unit,
     onSelectGridMode: (GridMode) -> Unit,
     onToggleShutterSound: (Boolean) -> Unit,
+    onToggleKeepScreenOn: (Boolean) -> Unit,
     onSelectPresetFolder: (SaveFolderPreset) -> Unit,
     onSelectCustomFolder: (treeUriString: String, displayLabel: String) -> Unit
 ) {
@@ -329,6 +330,37 @@ fun SettingsBottomSheet(
                 Switch(
                     checked = state.shutterSoundEnabled,
                     onCheckedChange = onToggleShutterSound,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.Black,
+                        checkedTrackColor = accent
+                    )
+                )
+            }
+
+            HorizontalDivider(color = TriCamColors.BorderHairline)
+
+            // Keep Screen Awake Toggle — persisted via DataStore, default ON
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Keep Screen Awake",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TriCamColors.TextPrimary
+                    )
+                    Text(
+                        text = "Prevent display from dimming or locking while framing shots",
+                        fontSize = 12.sp,
+                        color = TriCamColors.TextMuted
+                    )
+                }
+                Switch(
+                    checked = state.keepScreenOn,
+                    onCheckedChange = onToggleKeepScreenOn,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.Black,
                         checkedTrackColor = accent

@@ -168,6 +168,7 @@ data class CameraUiState(
     val customWatermarkText: String = "",
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
+    val keepScreenOn: Boolean = true,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
     val customTreeUri: String? = null,
     val customFolderLabel: String? = null,

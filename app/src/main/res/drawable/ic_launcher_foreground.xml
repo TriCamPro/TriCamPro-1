@@ -1,20 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Subtle drop shadow behind the triple-lens camera island (kept inside 66dp safe zone: ~24..84) -->
+    <path
+        android:fillColor="#66000000"
+        android:pathData="M34,26.5 L74,26.5 Q83.5,26.5 83.5,36 L83.5,76 Q83.5,85.5 74,85.5 L34,85.5 Q24.5,85.5 24.5,76 L24.5,36 Q24.5,26.5 34,26.5 Z" />
+
+    <!-- Outer metallic titanium camera module plate -->
+    <path android:pathData="M34,24 L74,24 Q84,24 84,34 L84,74 Q84,84 74,84 L34,84 Q24,84 24,74 L24,34 Q24,24 34,24 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="84"
+                android:endY="84"
+                android:startX="24"
+                android:startY="24"
+                android:type="linear">
+                <item android:color="#FF3A414E" android:offset="0.0" />
+                <item android:color="#FF1E222A" android:offset="0.5" />
+                <item android:color="#FF12151A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp metallic chamfer rim -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#F5F5F7"
-        android:strokeWidth="3.5"
-        android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z" />
+        android:pathData="M34,24.6 L74,24.6 Q83.4,24.6 83.4,34 L83.4,74 Q83.4,83.4 74,83.4 L34,83.4 Q24.6,83.4 24.6,74 L24.6,34 Q24.6,24.6 34,24.6 Z"
+        android:strokeWidth="1.1">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="84"
+                android:endY="84"
+                android:startX="24"
+                android:startY="24"
+                android:type="linear">
+                <item android:color="#B3D8E0EB" android:offset="0.0" />
+                <item android:color="#40647084" android:offset="0.5" />
+                <item android:color="#221E232B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- LENS 1: Top-Left (Main 26mm f/1.7) -->
+    <!-- Outer titanium bezel -->
     <path
-        android:fillColor="#FF6B00"
-        android:pathData="M54,42 A12,12 0 1,1 53.99,42 Z" />
+        android:fillColor="#FF111419"
+        android:pathData="M41.5,29.5 A12,12 0 1,1 41.49,29.5 Z"
+        android:strokeColor="#FF7A8599"
+        android:strokeWidth="1.5" />
+    <!-- Inner stepped ring -->
     <path
-        android:fillColor="#38BDF8"
-        android:pathData="M37,37 A4,4 0 1,1 36.99,37 Z" />
+        android:fillColor="#FF07090D"
+        android:pathData="M41.5,32.5 A9,9 0 1,1 41.49,32.5 Z"
+        android:strokeColor="#FF2E3542"
+        android:strokeWidth="0.9" />
+    <!-- Glass optic (deep sapphire blue-cyan coating) -->
+    <path android:pathData="M41.5,34.8 A6.7,6.7 0 1,1 41.49,34.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="39.5"
+                android:centerY="39.5"
+                android:gradientRadius="7.2"
+                android:type="radial">
+                <item android:color="#FF38BDF8" android:offset="0.0" />
+                <item android:color="#FF164E63" android:offset="0.55" />
+                <item android:color="#FF050A14" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Aperture pupil -->
     <path
-        android:fillColor="#FFD60A"
-        android:pathData="M71,37 A4,4 0 1,1 70.99,37 Z" />
+        android:fillColor="#FF030509"
+        android:pathData="M41.5,38.8 A2.7,2.7 0 1,1 41.49,38.8 Z" />
+    <!-- Crisp specular reflection highlights -->
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M38.6,37.2 A1.4,1.4 0 1,1 38.59,37.2 Z" />
+    <path
+        android:fillColor="#667DD3FC"
+        android:pathData="M44.1,44.0 A0.9,0.9 0 1,1 44.09,44.0 Z" />
+
+    <!-- LENS 2: Bottom-Left (Ultrawide 13mm) -->
+    <path
+        android:fillColor="#FF111419"
+        android:pathData="M41.5,54.5 A12,12 0 1,1 41.49,54.5 Z"
+        android:strokeColor="#FF7A8599"
+        android:strokeWidth="1.5" />
+    <path
+        android:fillColor="#FF07090D"
+        android:pathData="M41.5,57.5 A9,9 0 1,1 41.49,57.5 Z"
+        android:strokeColor="#FF2E3542"
+        android:strokeWidth="0.9" />
+    <!-- Glass optic (deep indigo-violet optical coating) -->
+    <path android:pathData="M41.5,59.8 A6.7,6.7 0 1,1 41.49,59.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="39.5"
+                android:centerY="64.5"
+                android:gradientRadius="7.2"
+                android:type="radial">
+                <item android:color="#FF818CF8" android:offset="0.0" />
+                <item android:color="#FF1E293B" android:offset="0.58" />
+                <item android:color="#FF05070E" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#FF030509"
+        android:pathData="M41.5,63.8 A2.7,2.7 0 1,1 41.49,63.8 Z" />
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M38.6,62.2 A1.4,1.4 0 1,1 38.59,62.2 Z" />
+    <path
+        android:fillColor="#66A5B4FC"
+        android:pathData="M44.2,69.1 A0.85,0.85 0 1,1 44.19,69.1 Z" />
+
+    <!-- LENS 3: Center-Right (Telephoto Periscope / Portrait) -->
+    <path
+        android:fillColor="#FF111419"
+        android:pathData="M66.5,42 A12,12 0 1,1 66.49,42 Z"
+        android:strokeColor="#FF9AA4B8"
+        android:strokeWidth="1.5" />
+    <path
+        android:fillColor="#FF07090D"
+        android:pathData="M66.5,45 A9,9 0 1,1 66.49,45 Z"
+        android:strokeColor="#FF2E3542"
+        android:strokeWidth="0.9" />
+    <!-- Glass optic (warm Hasselblad amber-emerald sheen) -->
+    <path android:pathData="M66.5,47.3 A6.7,6.7 0 1,1 66.49,47.3 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="64.5"
+                android:centerY="52"
+                android:gradientRadius="7.2"
+                android:type="radial">
+                <item android:color="#FFFB923C" android:offset="0.0" />
+                <item android:color="#FF451A03" android:offset="0.56" />
+                <item android:color="#FF07080C" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#FF030509"
+        android:pathData="M66.5,51.3 A2.7,2.7 0 1,1 66.49,51.3 Z" />
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M63.6,49.7 A1.4,1.4 0 1,1 63.59,49.7 Z" />
+    <path
+        android:fillColor="#66FFD60A"
+        android:pathData="M69.2,56.6 A0.85,0.85 0 1,1 69.19,56.6 Z" />
+
+    <!-- True-Tone LED Flash (Top-Right) -->
+    <path
+        android:fillColor="#FF242933"
+        android:pathData="M66.5,30.2 A4.2,4.2 0 1,1 66.49,30.2 Z"
+        android:strokeColor="#FF5A6475"
+        android:strokeWidth="0.8" />
+    <path
+        android:fillColor="#FFFDE68A"
+        android:pathData="M66.5,31.4 A3,3 0 1,1 66.49,31.4 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M65.8,32.7 A1.1,1.1 0 1,1 65.79,32.7 Z" />
+
+    <!-- LiDAR / Depth Sensor (Bottom-Right) -->
+    <path
+        android:fillColor="#FF0D1015"
+        android:pathData="M66.5,69.8 A3.8,3.8 0 1,1 66.49,69.8 Z"
+        android:strokeColor="#FF4B5563"
+        android:strokeWidth="0.8" />
+    <path
+        android:fillColor="#FF1F2937"
+        android:pathData="M66.5,71.2 A2.4,2.4 0 1,1 66.49,71.2 Z" />
+
+    <!-- Subtle orange Pro camera accent dot (micro mic) -->
+    <path
+        android:fillColor="#FFFF6B00"
+        android:pathData="M75.5,74.2 A1.1,1.1 0 1,1 75.49,74.2 Z" />
 </vector>

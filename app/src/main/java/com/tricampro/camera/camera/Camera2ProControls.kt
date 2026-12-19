@@ -43,6 +43,29 @@ object Camera2ProControls {
     suspend fun applyState(camera: Camera, state: CameraUiState) {
         val hw = state.hardwareInfo
         val c2Control = Camera2CameraControl.from(camera.cameraControl)
+        val isNightMode = state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT ||
+            state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT_PLUS
+
+        // Night & Night+ MUST use standard auto-exposure on Samsung Exynos 7904 (no manual AE_OFF / EV overrides)
+        if (isNightMode) {
+            try {
+                val fpsRange = selectBestFpsRange(camera.cameraInfo, preferHighFloor = false)
+                val aeOptions = CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_MODE,
+                        CaptureRequest.CONTROL_AE_MODE_ON
+                    )
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                        fpsRange
+                    )
+                    .build()
+                c2Control.setCaptureRequestOptions(aeOptions).await()
+            } catch (_: Throwable) {
+                // Ignore unsupported vendor options
+            }
+            return
+        }
 
         val wantsFastShutter = state.brandMode == BrandMode.GALAXY && state.fastShutterLockEnabled
         val wantsOppoManual = state.brandMode == BrandMode.OPPO &&
@@ -113,17 +136,18 @@ object Camera2ProControls {
     }
 
     suspend fun applyExposureCompensation(camera: Camera, state: CameraUiState) {
+        if (state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT ||
+            state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT_PLUS
+        ) {
+            // Never force EV compensation changes in Night/Night+ on Exynos 7904
+            return
+        }
         val expState = camera.cameraInfo.exposureState
         if (!expState.isExposureCompensationSupported) return
 
         val range = expState.exposureCompensationRange
         val targetIndex = when (state.brandMode) {
             BrandMode.OPPO -> {
-                // Slight shadow preservation in atmospheric Night mode (-1 step) plus manual EV bias
-                val nightOffset = if (
-                    state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT ||
-                    state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT_PLUS
-                ) -1 else 0
                 val isoBias = if (!state.hardwareInfo.supportsManualSensor && state.oppoIso > 0) {
                     when {
                         state.oppoIso <= 200 -> -1
@@ -131,7 +155,7 @@ object Camera2ProControls {
                         else -> 0
                     }
                 } else 0
-                (state.oppoEvBiasSteps + nightOffset + isoBias).coerceIn(range.lower, range.upper)
+                (state.oppoEvBiasSteps + isoBias).coerceIn(range.lower, range.upper)
             }
             BrandMode.GALAXY -> {
                 if (state.fastShutterLockEnabled && !state.hardwareInfo.supportsManualSensor) {

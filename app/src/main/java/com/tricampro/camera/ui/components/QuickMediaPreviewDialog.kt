@@ -735,12 +735,7 @@ private fun GalleryGridTile(
         modifier = Modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(6.dp))
-            .background(Color(0xFF161922))
-            .border(
-                width = if (isSelected) 2.dp else 0.dp,
-                color = if (isSelected) accentColor else Color.Transparent,
-                shape = RoundedCornerShape(6.dp)
-            )
+            .background(Color(0xFF1C1C1E))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
@@ -756,6 +751,17 @@ private fun GalleryGridTile(
                 modifier = Modifier.fillMaxSize()
             )
         }
+
+        // Crisp subtle border drawn above the photo so dark/night photos remain clearly distinct tiles
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .border(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) accentColor else Color.White.copy(alpha = 0.35f),
+                    shape = RoundedCornerShape(6.dp)
+                )
+        )
 
         if (isSelected) {
             Box(
@@ -995,18 +1001,31 @@ private fun PagerMediaPage(
     ) {
         val bmp = bitmap
         if (bmp != null) {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val fittedSizeModifier = if (containerSize.width > 0 && containerSize.height > 0 && bmp.width > 0 && bmp.height > 0) {
+                val cw = containerSize.width.toFloat()
+                val ch = containerSize.height.toFloat()
+                val imgAspect = bmp.width.toFloat() / bmp.height.toFloat()
+                val boxAspect = cw / ch
+                val fitW = if (imgAspect >= boxAspect) cw else ch * imgAspect
+                val fitH = if (imgAspect >= boxAspect) cw / imgAspect else ch
+                with(density) { Modifier.size(width = fitW.toDp(), height = fitH.toDp()) }
+            } else {
+                Modifier.fillMaxSize()
+            }
+
             Image(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = item.displayName,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
+                modifier = fittedSizeModifier
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
                         translationX = offset.x
                         translationY = offset.y
                     }
+                    .border(1.dp, Color.White.copy(alpha = 0.3f))
             )
         } else {
             CircularProgressIndicator(color = accentColor, modifier = Modifier.size(32.dp))
