@@ -2,8 +2,6 @@ package com.tricampro.camera.ui
 
 import android.view.TextureView
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -13,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,12 +91,78 @@ fun CameraScreen(
         }
     }
 
-    // Non-blocking shutter flash animation triggered instantly on every tap
-    val flashAlpha = remember { Animatable(0f) }
-    LaunchedEffect(state.shutterFlashId) {
-        if (state.shutterFlashId > 0L) {
-            flashAlpha.snapTo(0.65f)
-            flashAlpha.animateTo(0f, animationSpec = tween(durationMillis = 120))
+    // Fallback darkness check for front-camera Flash AUTO when a device lacks Sensor.TYPE_LIGHT
+    DisposableEffect(viewModel, previewViewRef) {
+        viewModel.previewDarknessProbe = {
+            val bmp = runCatching { previewViewRef?.bitmap }.getOrNull()
+            if (bmp == null) {
+                null
+            } else {
+                try {
+                    val w = bmp.width
+                    val h = bmp.height
+                    if (w <= 0 || h <= 0) {
+                        null
+                    } else {
+                        var sumLuma = 0.0
+                        var count = 0
+                        val steps = 8
+                        for (gx in 1..steps) {
+                            val px = (w * gx) / (steps + 1)
+                            for (gy in 1..steps) {
+                                val py = (h * gy) / (steps + 1)
+                                val c = bmp.getPixel(px, py)
+                                val r = (c shr 16) and 0xFF
+                                val g = (c shr 8) and 0xFF
+                                val b = c and 0xFF
+                                sumLuma += 0.299 * r + 0.587 * g + 0.114 * b
+                                count++
+                            }
+                        }
+                        if (count > 0) (sumLuma / count) < 65.0 else null
+                    }
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { bmp.recycle() }
+                }
+            }
+        }
+        onDispose {
+            viewModel.previewDarknessProbe = null
+        }
+    }
+
+    // Strict front-camera-only screen flash: boost window brightness to max while glowing white
+    val shouldShowFrontScreenFlash =
+        state.isFrontScreenFlashActive &&
+            state.isFrontCamera &&
+            state.frontScreenFlashEnabled
+
+    var savedScreenBrightness by remember { mutableStateOf<Float?>(null) }
+    DisposableEffect(hostView, shouldShowFrontScreenFlash) {
+        val window = (hostView.context as? android.app.Activity)?.window
+        if (window != null) {
+            val lp = window.attributes
+            if (shouldShowFrontScreenFlash) {
+                if (savedScreenBrightness == null) {
+                    savedScreenBrightness = lp.screenBrightness
+                }
+                lp.screenBrightness = android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+                window.attributes = lp
+            } else if (savedScreenBrightness != null) {
+                lp.screenBrightness = savedScreenBrightness!!
+                window.attributes = lp
+                savedScreenBrightness = null
+            }
+        }
+        onDispose {
+            if (window != null && savedScreenBrightness != null) {
+                val lp = window.attributes
+                lp.screenBrightness = savedScreenBrightness!!
+                window.attributes = lp
+                savedScreenBrightness = null
+            }
         }
     }
 
@@ -190,15 +253,6 @@ fun CameraScreen(
                 }
 
                 ViewfinderOverlays(state = state)
-
-                // Instant non-blocking shutter flash overlay
-                if (flashAlpha.value > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.White.copy(alpha = flashAlpha.value))
-                    )
-                }
             }
 
             // 3. Brand-Specific Pro Controls (Styles/Aperture, Fast Shutter/Horizon, 18 Hasselblad LUTs + ISO/Shutter)
@@ -239,6 +293,16 @@ fun CameraScreen(
                 )
             }
         }
+
+        // White screen-flash overlay is strictly restricted to the front selfie camera when enabled
+        if (shouldShowFrontScreenFlash) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(100f)
+                    .background(Color.White)
+            )
+        }
     }
 
     if (showSettings) {
@@ -250,6 +314,7 @@ fun CameraScreen(
             onSelectGridMode = viewModel::setGridMode,
             onToggleShutterSound = viewModel::setShutterSoundEnabled,
             onToggleKeepScreenOn = viewModel::setKeepScreenOn,
+            onToggleFrontScreenFlash = viewModel::setFrontScreenFlashEnabled,
             onSelectPresetFolder = viewModel::selectPresetSaveFolder,
             onSelectCustomFolder = viewModel::selectCustomSaveFolder
         )

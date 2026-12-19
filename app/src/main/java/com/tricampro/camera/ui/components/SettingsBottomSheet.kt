@@ -63,6 +63,7 @@ fun SettingsBottomSheet(
     onSelectGridMode: (GridMode) -> Unit,
     onToggleShutterSound: (Boolean) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
+    onToggleFrontScreenFlash: (Boolean) -> Unit,
     onSelectPresetFolder: (SaveFolderPreset) -> Unit,
     onSelectCustomFolder: (treeUriString: String, displayLabel: String) -> Unit
 ) {
@@ -361,6 +362,37 @@ fun SettingsBottomSheet(
                 Switch(
                     checked = state.keepScreenOn,
                     onCheckedChange = onToggleKeepScreenOn,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.Black,
+                        checkedTrackColor = accent
+                    )
+                )
+            }
+
+            HorizontalDivider(color = TriCamColors.BorderHairline)
+
+            // Front Screen Flash Toggle — persisted via DataStore, default ON
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Front Screen Flash",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TriCamColors.TextPrimary
+                    )
+                    Text(
+                        text = "Use bright white display glow to light selfies when Flash is ON or AUTO in low light",
+                        fontSize = 12.sp,
+                        color = TriCamColors.TextMuted
+                    )
+                }
+                Switch(
+                    checked = state.frontScreenFlashEnabled,
+                    onCheckedChange = onToggleFrontScreenFlash,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.Black,
                         checkedTrackColor = accent

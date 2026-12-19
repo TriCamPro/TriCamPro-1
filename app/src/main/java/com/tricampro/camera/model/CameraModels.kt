@@ -161,6 +161,7 @@ data class CameraUiState(
     val burstMaxShots: Int = 20,
     val pendingSavesCount: Int = 0,
     val shutterFlashId: Long = 0L,
+    val isFrontScreenFlashActive: Boolean = false,
     val statusBanner: String? = null,
 
     // Persisted settings
@@ -169,6 +170,7 @@ data class CameraUiState(
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
+    val frontScreenFlashEnabled: Boolean = true,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
     val customTreeUri: String? = null,
     val customFolderLabel: String? = null,

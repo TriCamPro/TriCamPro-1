@@ -22,6 +22,7 @@ data class PersistedSettings(
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val shutterSoundEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
+    val frontScreenFlashEnabled: Boolean = true,
     val saveFolderPath: String = SaveFolderPreset.DCIM_TRICAM.relativePath,
     val customTreeUri: String? = null,
     val customFolderLabel: String? = null
@@ -36,6 +37,7 @@ class SettingsRepository(private val context: Context) {
         val GRID_MODE = stringPreferencesKey("grid_mode")
         val SHUTTER_SOUND = booleanPreferencesKey("shutter_sound_enabled")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val FRONT_SCREEN_FLASH = booleanPreferencesKey("front_screen_flash_enabled")
         val SAVE_FOLDER_PATH = stringPreferencesKey("save_folder_path")
         val CUSTOM_TREE_URI = stringPreferencesKey("custom_save_tree_uri")
         val CUSTOM_FOLDER_LABEL = stringPreferencesKey("custom_save_folder_label")
@@ -57,6 +59,7 @@ class SettingsRepository(private val context: Context) {
             gridMode = grid,
             shutterSoundEnabled = prefs[Keys.SHUTTER_SOUND] ?: true,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+            frontScreenFlashEnabled = prefs[Keys.FRONT_SCREEN_FLASH] ?: true,
             saveFolderPath = prefs[Keys.SAVE_FOLDER_PATH] ?: SaveFolderPreset.DCIM_TRICAM.relativePath,
             customTreeUri = prefs[Keys.CUSTOM_TREE_URI],
             customFolderLabel = prefs[Keys.CUSTOM_FOLDER_LABEL]
@@ -92,6 +95,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepScreenOn(enabled: Boolean) {
         context.dataStore.edit { it[Keys.KEEP_SCREEN_ON] = enabled }
+    }
+
+    suspend fun setFrontScreenFlashEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.FRONT_SCREEN_FLASH] = enabled }
     }
 
     suspend fun setPresetSaveFolder(relativePath: String) {

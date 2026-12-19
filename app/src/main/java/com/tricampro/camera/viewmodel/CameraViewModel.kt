@@ -8,6 +8,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CaptureRequest
 import android.location.Location
 import android.location.LocationManager
@@ -149,6 +153,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = SettingsRepository(appContext)
     private val lensManager = LensManager(appContext)
     private val horizonSensor = HorizonSensorManager(appContext)
+    private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val ambientLightSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_LIGHT)
+    @Volatile
+    private var lastAmbientLux: Float? = null
+    private val ambientLightListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            event?.values?.firstOrNull()?.let { lastAmbientLux = it }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+    var previewDarknessProbe: (() -> Boolean?)? = null
     private val glProcessor = GlCameraEffectProcessor()
     private val portraitBokehProcessor = PortraitBokehProcessor()
 
@@ -274,6 +290,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         gridMode = prefs.gridMode,
                         shutterSoundEnabled = prefs.shutterSoundEnabled,
                         keepScreenOn = prefs.keepScreenOn,
+                        frontScreenFlashEnabled = prefs.frontScreenFlashEnabled,
                         saveFolderPath = prefs.saveFolderPath,
                         customTreeUri = prefs.customTreeUri,
                         customFolderLabel = prefs.customFolderLabel
@@ -294,6 +311,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         horizonSensor.start()
+        ambientLightSensor?.let { sensor ->
+            runCatching {
+                sensorManager?.registerListener(ambientLightListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+            }
+        }
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -423,7 +445,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setJpegQuality(92)
                     .setResolutionSelector(resolutionSelector)
-                    .setFlashMode(mapFlashMode(state.flashState))
+                    .setFlashMode(effectiveImageCaptureFlashMode(state))
                     .build()
                 imageCapture = imgCapture
                 videoCapture = null
@@ -465,6 +487,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             var usedHardwareNight = false
             val camera = try {
+                setRearTorchEnabled(false)
                 provider.unbindAll()
                 if (hardwareNightSelector != null) {
                     val boundExt = try {
@@ -533,6 +556,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             camera.cameraInfo.zoomState.observeForever(zoomStateObserver)
 
             applyZoomToCamera(camera, resolved.initialZoomRatio, _uiState.value.currentZoom)
+            // Keep torch off on bind; torch activates only while actively recording rear video with Flash ON
+            setRearTorchEnabled(false)
             if (!usedHardwareNight) {
                 Camera2ProControls.applyState(camera, _uiState.value)
             }
@@ -596,6 +621,38 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         FlashState.OFF -> ImageCapture.FLASH_MODE_OFF
         FlashState.AUTO -> ImageCapture.FLASH_MODE_AUTO
         FlashState.ON -> ImageCapture.FLASH_MODE_ON
+    }
+
+    private fun effectiveImageCaptureFlashMode(state: CameraUiState): Int =
+        if (state.isFrontCamera) {
+            // Front camera strictly uses the controlled white screen-flash overlay, never hardware flash
+            ImageCapture.FLASH_MODE_OFF
+        } else {
+            mapFlashMode(state.flashState)
+        }
+
+    private fun setRearTorchEnabled(enabled: Boolean) {
+        val cam = boundCamera ?: return
+        if (!cam.cameraInfo.hasFlashUnit()) return
+        runCatching { cam.cameraControl.enableTorch(enabled) }
+    }
+
+    private fun isCurrentSceneDark(): Boolean {
+        val lux = lastAmbientLux
+        if (lux != null) {
+            return lux < 25f
+        }
+        return previewDarknessProbe?.invoke() ?: false
+    }
+
+    private fun shouldTriggerFrontScreenFlash(state: CameraUiState): Boolean {
+        if (!state.isFrontCamera) return false
+        if (!state.frontScreenFlashEnabled) return false
+        return when (state.flashState) {
+            FlashState.ON -> true
+            FlashState.AUTO -> isCurrentSceneDark()
+            FlashState.OFF -> false
+        }
     }
 
     private fun getEffectiveMaxZoom(): Float {
@@ -794,8 +851,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             FlashState.ON -> FlashState.OFF
         }
         _uiState.update { it.copy(flashState = next) }
-        imageCapture?.flashMode = mapFlashMode(next)
+        val updated = _uiState.value
+        imageCapture?.flashMode = effectiveImageCaptureFlashMode(updated)
         directUltrawide.updateFlashState(next)
+        if (updated.isRecording && !updated.isFrontCamera && updated.captureMode == CaptureMode.VIDEO) {
+            setRearTorchEnabled(next == FlashState.ON)
+        } else if (!updated.isRecording) {
+            setRearTorchEnabled(false)
+        }
     }
 
     fun triggerTapToFocus(meteringPoint: MeteringPoint?, normalizedX: Float, normalizedY: Float) {
@@ -934,6 +997,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setKeepScreenOn(enabled) }
     }
 
+    fun setFrontScreenFlashEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                frontScreenFlashEnabled = enabled,
+                isFrontScreenFlashActive = if (enabled) it.isFrontScreenFlashActive else false
+            )
+        }
+        viewModelScope.launch { settingsRepo.setFrontScreenFlashEnabled(enabled) }
+    }
+
     fun selectPresetSaveFolder(preset: SaveFolderPreset) {
         _uiState.update {
             it.copy(
@@ -973,9 +1046,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Direct Camera2 ultrawide capture (ImageReader, fixed-focus, feeds exact same save pipeline!)
+        // Direct Camera2 ultrawide capture (rear camera — never trigger white screen flash)
         if (state.isUsingDirectCamera2Ultrawide) {
-            _uiState.update { it.copy(shutterFlashId = System.nanoTime()) }
             playActionSound(MediaActionSound.SHUTTER_CLICK)
             val capturedAtMs = System.currentTimeMillis()
             val seq = captureSequence.incrementAndGet()
@@ -1074,61 +1146,78 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val capture = imageCapture ?: return
+        // Ensure ImageCapture flashMode strictly matches rear hardware LED flash vs front OFF
+        capture.flashMode = effectiveImageCaptureFlashMode(state)
 
-        _uiState.update { it.copy(shutterFlashId = System.nanoTime()) }
-        playActionSound(MediaActionSound.SHUTTER_CLICK)
-
+        val useFrontScreenFlash = shouldTriggerFrontScreenFlash(state)
         val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
         val capturedAtMs = System.currentTimeMillis()
         val seq = captureSequence.incrementAndGet()
 
         if (state.captureMode == CaptureMode.NIGHT) {
             val useHardwareNight = isHardwareNightExtensionActive
-            // Standard single-frame AE capture (or native hardware ExtensionMode.NIGHT when supported)
-            capture.takePicture(
-                captureExecutor,
-                object : ImageCapture.OnImageCapturedCallback() {
-                    override fun onCaptureSuccess(image: ImageProxy) {
-                        val bytes = try {
-                            val buffer = image.planes[0].buffer
-                            ByteArray(buffer.remaining()).also { buffer.get(it) }
-                        } catch (_: Throwable) {
-                            null
-                        } finally {
-                            image.close()
-                        }
-                        if (bytes != null) {
-                            val location = getLastKnownLocationSafe()
-                            val job = if (useHardwareNight) {
-                                PendingPhotoJob.Single(
-                                    jpegBytes = bytes,
-                                    snapshot = state,
-                                    hwMaxZoom = hwMax,
-                                    capturedAtMs = capturedAtMs,
-                                    sequence = seq,
-                                    location = location
-                                )
-                            } else {
-                                PendingPhotoJob.NightEnhance(
-                                    jpegBytes = bytes,
-                                    snapshot = state,
-                                    hwMaxZoom = hwMax,
-                                    capturedAtMs = capturedAtMs,
-                                    sequence = seq,
-                                    location = location
-                                )
+            val runNightCapture = {
+                playActionSound(MediaActionSound.SHUTTER_CLICK)
+                capture.takePicture(
+                    captureExecutor,
+                    object : ImageCapture.OnImageCapturedCallback() {
+                        override fun onCaptureSuccess(image: ImageProxy) {
+                            if (useFrontScreenFlash) {
+                                _uiState.update { it.copy(isFrontScreenFlashActive = false) }
                             }
-                            enqueueSaveJob(job)
-                        } else {
-                            showTransientBanner("Night capture buffer error")
+                            val bytes = try {
+                                val buffer = image.planes[0].buffer
+                                ByteArray(buffer.remaining()).also { buffer.get(it) }
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                image.close()
+                            }
+                            if (bytes != null) {
+                                val location = getLastKnownLocationSafe()
+                                val job = if (useHardwareNight) {
+                                    PendingPhotoJob.Single(
+                                        jpegBytes = bytes,
+                                        snapshot = state,
+                                        hwMaxZoom = hwMax,
+                                        capturedAtMs = capturedAtMs,
+                                        sequence = seq,
+                                        location = location
+                                    )
+                                } else {
+                                    PendingPhotoJob.NightEnhance(
+                                        jpegBytes = bytes,
+                                        snapshot = state,
+                                        hwMaxZoom = hwMax,
+                                        capturedAtMs = capturedAtMs,
+                                        sequence = seq,
+                                        location = location
+                                    )
+                                }
+                                enqueueSaveJob(job)
+                            } else {
+                                showTransientBanner("Night capture buffer error")
+                            }
+                        }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            if (useFrontScreenFlash) {
+                                _uiState.update { it.copy(isFrontScreenFlashActive = false) }
+                            }
+                            showTransientBanner("Night capture failed: ${exception.localizedMessage ?: "Busy"}")
                         }
                     }
-
-                    override fun onError(exception: ImageCaptureException) {
-                        showTransientBanner("Night capture failed: ${exception.localizedMessage ?: "Busy"}")
-                    }
+                )
+            }
+            if (useFrontScreenFlash) {
+                viewModelScope.launch {
+                    _uiState.update { it.copy(isFrontScreenFlashActive = true) }
+                    delay(280L)
+                    runNightCapture()
                 }
-            )
+            } else {
+                runNightCapture()
+            }
             return
         }
 
@@ -1136,7 +1225,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (state.isNightPlusCapturing) return
             if (isHardwareNightExtensionActive) {
                 // Delegate directly to the device's factory hardware Night Sight pipeline
-                _uiState.update { it.copy(isNightPlusCapturing = true, nightPlusProgress = 0.12f, statusBanner = null) }
+                _uiState.update {
+                    it.copy(
+                        isNightPlusCapturing = true,
+                        nightPlusProgress = 0.12f,
+                        isFrontScreenFlashActive = useFrontScreenFlash,
+                        statusBanner = null
+                    )
+                }
                 viewModelScope.launch {
                     val progressJob = launch {
                         val startedAt = System.currentTimeMillis()
@@ -1150,9 +1246,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     try {
+                        if (useFrontScreenFlash) delay(280L)
+                        playActionSound(MediaActionSound.SHUTTER_CLICK)
                         val bytes = captureJpegBytes(capture)
                         progressJob.cancel()
-                        _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                        _uiState.update {
+                            it.copy(
+                                isNightPlusCapturing = false,
+                                nightPlusProgress = 0f,
+                                isFrontScreenFlashActive = false
+                            )
+                        }
                         val location = getLastKnownLocationSafe()
                         enqueueSaveJob(
                             PendingPhotoJob.Single(
@@ -1166,13 +1270,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     } catch (e: Throwable) {
                         progressJob.cancel()
-                        _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                        _uiState.update {
+                            it.copy(
+                                isNightPlusCapturing = false,
+                                nightPlusProgress = 0f,
+                                isFrontScreenFlashActive = false
+                            )
+                        }
                         showTransientBanner("Night+ capture failed: ${e.localizedMessage ?: "Busy"}")
                     }
                 }
                 return
             }
-            _uiState.update { it.copy(isNightPlusCapturing = true, nightPlusProgress = 0.04f, statusBanner = null) }
+            _uiState.update {
+                it.copy(
+                    isNightPlusCapturing = true,
+                    nightPlusProgress = 0.04f,
+                    isFrontScreenFlashActive = useFrontScreenFlash,
+                    statusBanner = null
+                )
+            }
             viewModelScope.launch {
                 val progressJob = launch {
                     val startedAt = System.currentTimeMillis()
@@ -1186,10 +1303,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 try {
+                    if (useFrontScreenFlash) delay(280L)
+                    playActionSound(MediaActionSound.SHUTTER_CLICK)
                     val frames = captureNightPlusBracketBytes(capture)
                     progressJob.cancel()
                     // Immediate shutter unlock right after 4th frame finishes capturing
-                    _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                    _uiState.update {
+                        it.copy(
+                            isNightPlusCapturing = false,
+                            nightPlusProgress = 0f,
+                            isFrontScreenFlashActive = false
+                        )
+                    }
                     val location = getLastKnownLocationSafe()
                     enqueueSaveJob(
                         PendingPhotoJob.NightPlusStack(
@@ -1204,47 +1329,71 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     showTransientBanner("Night+ stacking in background...")
                 } catch (e: Throwable) {
                     progressJob.cancel()
-                    _uiState.update { it.copy(isNightPlusCapturing = false, nightPlusProgress = 0f) }
+                    _uiState.update {
+                        it.copy(
+                            isNightPlusCapturing = false,
+                            nightPlusProgress = 0f,
+                            isFrontScreenFlashActive = false
+                        )
+                    }
                     showTransientBanner("Night+ capture failed: ${e.localizedMessage ?: "Busy"}")
                 }
             }
             return
         }
 
-        capture.takePicture(
-            captureExecutor,
-            object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val bytes = try {
-                        val buffer = image.planes[0].buffer
-                        ByteArray(buffer.remaining()).also { buffer.get(it) }
-                    } catch (_: Throwable) {
-                        null
-                    } finally {
-                        image.close()
-                    }
-                    if (bytes != null) {
-                        val location = getLastKnownLocationSafe()
-                        enqueueSaveJob(
-                            PendingPhotoJob.Single(
-                                jpegBytes = bytes,
-                                snapshot = state,
-                                hwMaxZoom = hwMax,
-                                capturedAtMs = capturedAtMs,
-                                sequence = seq,
-                                location = location
+        val runStandardCapture = {
+            playActionSound(MediaActionSound.SHUTTER_CLICK)
+            capture.takePicture(
+                captureExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        if (useFrontScreenFlash) {
+                            _uiState.update { it.copy(isFrontScreenFlashActive = false) }
+                        }
+                        val bytes = try {
+                            val buffer = image.planes[0].buffer
+                            ByteArray(buffer.remaining()).also { buffer.get(it) }
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            image.close()
+                        }
+                        if (bytes != null) {
+                            val location = getLastKnownLocationSafe()
+                            enqueueSaveJob(
+                                PendingPhotoJob.Single(
+                                    jpegBytes = bytes,
+                                    snapshot = state,
+                                    hwMaxZoom = hwMax,
+                                    capturedAtMs = capturedAtMs,
+                                    sequence = seq,
+                                    location = location
+                                )
                             )
-                        )
-                    } else {
-                        showTransientBanner("Capture buffer error")
+                        } else {
+                            showTransientBanner("Capture buffer error")
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (useFrontScreenFlash) {
+                            _uiState.update { it.copy(isFrontScreenFlashActive = false) }
+                        }
+                        showTransientBanner("Capture failed: ${exception.localizedMessage ?: "Busy"}")
                     }
                 }
-
-                override fun onError(exception: ImageCaptureException) {
-                    showTransientBanner("Capture failed: ${exception.localizedMessage ?: "Busy"}")
-                }
+            )
+        }
+        if (useFrontScreenFlash) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isFrontScreenFlashActive = true) }
+                delay(280L)
+                runStandardCapture()
             }
-        )
+        } else {
+            runStandardCapture()
+        }
     }
 
     private fun playActionSound(soundType: Int) {
@@ -1278,10 +1427,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val maxShots = state.burstMaxShots
         val hwMax = boundCamera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 8.0f
 
+        val useFrontScreenFlash = shouldTriggerFrontScreenFlash(state)
         _uiState.update {
             it.copy(
                 isBurstCapturing = true,
                 burstShotCount = 0,
+                isFrontScreenFlashActive = useFrontScreenFlash,
                 statusBanner = null
             )
         }
@@ -1290,15 +1441,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         burstJob = viewModelScope.launch {
             var count = 0
             try {
+                if (useFrontScreenFlash) delay(240L)
                 while (!burstStopRequested && count < maxShots) {
                     val shotState = _uiState.value
                     val bytes = captureSingleRawBytes(shotState) ?: break
                     count++
                     _uiState.update {
-                        it.copy(
-                            burstShotCount = count,
-                            shutterFlashId = System.nanoTime()
-                        )
+                        it.copy(burstShotCount = count)
                     }
                     playActionSound(MediaActionSound.SHUTTER_CLICK)
                     val location = getLastKnownLocationSafe()
@@ -1321,7 +1470,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         isBurstCapturing = false,
-                        burstShotCount = 0
+                        burstShotCount = 0,
+                        isFrontScreenFlashActive = false
                     )
                 }
                 if (count > 0) {
@@ -1539,6 +1689,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun toggleVideoRecording() {
         val current = activeRecording
         if (current != null) {
+            setRearTorchEnabled(false)
             current.stop()
             activeRecording = null
             recordingTimerJob?.cancel()
@@ -1609,6 +1760,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             when (event) {
                 is VideoRecordEvent.Start -> {
                     playActionSound(MediaActionSound.START_VIDEO_RECORDING)
+                    val liveState = _uiState.value
+                    setRearTorchEnabled(!liveState.isFrontCamera && liveState.flashState == FlashState.ON)
                     _uiState.update { it.copy(isRecording = true, recordingElapsedSec = 0) }
                     recordingTimerJob?.cancel()
                     recordingTimerJob = viewModelScope.launch {
@@ -1619,6 +1772,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 is VideoRecordEvent.Finalize -> {
+                    setRearTorchEnabled(false)
                     playActionSound(MediaActionSound.STOP_VIDEO_RECORDING)
                     recordingTimerJob?.cancel()
                     activeRecording = null
@@ -1975,6 +2129,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         portraitBokehProcessor.close()
         directUltrawide.release()
         runCatching { activeVideoPfd?.close() }
+        setRearTorchEnabled(false)
+        runCatching { sensorManager?.unregisterListener(ambientLightListener) }
+        previewDarknessProbe = null
         horizonSensor.stop()
         glProcessor.release()
         cameraSound?.release()

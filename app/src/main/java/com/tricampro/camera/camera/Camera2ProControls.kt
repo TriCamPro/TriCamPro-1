@@ -46,15 +46,12 @@ object Camera2ProControls {
         val isNightMode = state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT ||
             state.captureMode == com.tricampro.camera.model.CaptureMode.NIGHT_PLUS
 
-        // Night & Night+ MUST use standard auto-exposure on Samsung Exynos 7904 (no manual AE_OFF / EV overrides)
+        // Night & Night+ keep standard auto-exposure (no manual AE_OFF / EV overrides).
+        // Omit CONTROL_AE_MODE so CameraX ImageCapture.flashMode (ON/AUTO/OFF) remains authoritative.
         if (isNightMode) {
             try {
                 val fpsRange = selectBestFpsRange(camera.cameraInfo, preferHighFloor = false)
                 val aeOptions = CaptureRequestOptions.Builder()
-                    .setCaptureRequestOption(
-                        CaptureRequest.CONTROL_AE_MODE,
-                        CaptureRequest.CONTROL_AE_MODE_ON
-                    )
                     .setCaptureRequestOption(
                         CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                         fpsRange
@@ -113,15 +110,11 @@ object Camera2ProControls {
         }
 
         // Graceful Exynos 7904 LIMITED HAL fallback:
-        // Keep AE active, lock FPS floor to 30fps when Fast Shutter Lock is active to shorten shutter integration,
-        // and apply EV compensation safely within device bounds.
+        // Do NOT pin CONTROL_AE_MODE_ON so CameraX ImageCapture.flashMode (ON_ALWAYS_FLASH / ON_AUTO_FLASH)
+        // can fire the physical rear LED flash. Replacing CaptureRequestOptions also clears any prior AE_OFF.
         try {
             val fpsRange = selectBestFpsRange(camera.cameraInfo, preferHighFloor = wantsFastShutter)
             val aeOptions = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AE_MODE,
-                    CaptureRequest.CONTROL_AE_MODE_ON
-                )
                 .setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     fpsRange
